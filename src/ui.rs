@@ -2066,7 +2066,18 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
             .iter()
             .position(|row| row.file == Some(review.selected_file))
             .unwrap_or(0);
-        let mut state = ListState::default().with_selected(Some(selected));
+        let first_file = rows[..selected].iter().all(|row| row.file.is_none());
+        let top = scroll_sidebar(
+            review.sidebar_top.get(),
+            selected,
+            rows.len(),
+            usize::from(files_body.height),
+            first_file,
+        );
+        review.sidebar_top.set(top);
+        let mut state = ListState::default()
+            .with_offset(top)
+            .with_selected(Some(selected));
         frame.render_stateful_widget(
             List::new(
                 rows.into_iter()
@@ -3023,6 +3034,31 @@ fn scroll_viewport(
         _ => previous_top,
     };
     top.min(total - height)
+}
+
+fn scroll_sidebar(
+    previous_top: usize,
+    selected: usize,
+    total: usize,
+    height: usize,
+    first_file: bool,
+) -> usize {
+    if total <= height || height == 0 {
+        return 0;
+    }
+    let max_top = total - height;
+    let top = previous_top.min(max_top);
+    let top = if first_file {
+        // Reveal leading directory headers that sit above the first selectable file.
+        selected.saturating_add(1).saturating_sub(height)
+    } else if selected < top {
+        selected
+    } else if selected >= top + height {
+        selected.saturating_add(1).saturating_sub(height)
+    } else {
+        top
+    };
+    top.min(max_top)
 }
 
 fn truncate(text: &str, width: usize) -> String {
@@ -4663,6 +4699,84 @@ mod tests {
             "k never moves the cursor back down the screen: {rows:?}"
         );
         assert!(lowest > highest);
+    }
+
+    #[test]
+    fn sidebar_scrolls_only_at_the_top_and_bottom_edges_of_the_viewport() {
+        assert_eq!(scroll_sidebar(3, 2, 5, 10, false), 0);
+        assert_eq!(scroll_sidebar(3, 2, 10, 0, false), 0);
+        assert_eq!(scroll_sidebar(20, 12, 16, 7, false), 9);
+
+        assert_eq!(scroll_sidebar(0, 4, 16, 7, false), 0);
+        assert_eq!(scroll_sidebar(0, 7, 16, 7, false), 1);
+        assert_eq!(scroll_sidebar(9, 12, 16, 7, false), 9);
+        assert_eq!(scroll_sidebar(9, 8, 16, 7, false), 8);
+
+        assert_eq!(scroll_sidebar(2, 1, 16, 7, true), 0);
+        assert_eq!(scroll_sidebar(10, 8, 20, 5, true), 4);
+    }
+
+    #[test]
+    fn sidebar_cursor_moves_through_the_viewport_before_scrolling_in_either_direction() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new(std::env::temp_dir(), false);
+        let mut data = demo_data();
+        data.files = (1..=15)
+            .map(|index| prpr::model::ChangedFile {
+                filename: format!("src/f{index:02}.rs"),
+                previous_filename: None,
+                status: "modified".into(),
+                additions: 1,
+                deletions: 0,
+                patch: Some("@@ -1 +1 @@\n-old\n+new".into()),
+            })
+            .collect();
+        app.loaded(data).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE))
+            .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let sidebar_state = |terminal: &Terminal<TestBackend>| -> (u16, String) {
+            let buffer = terminal.backend().buffer();
+            let highlighted_y = (5..12)
+                .find(|&y| buffer[(0, y)].bg == PANEL)
+                .expect("selected sidebar item must be highlighted");
+            let top_row = (0..22).map(|x| buffer[(x, 5)].symbol()).collect::<String>();
+            (highlighted_y, top_row)
+        };
+
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let (initial_y, initial_top) = sidebar_state(&terminal);
+        assert_eq!(initial_y, 6);
+        assert!(initial_top.contains("▾ src"), "{initial_top:?}");
+        assert_eq!(app.review.as_ref().unwrap().sidebar_top.get(), 0);
+
+        let mut down_ys = Vec::new();
+        let mut down_tops = Vec::new();
+        for _ in 0..14 {
+            app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+                .unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let (y, _) = sidebar_state(&terminal);
+            down_ys.push(y);
+            down_tops.push(app.review.as_ref().unwrap().sidebar_top.get());
+        }
+        assert_eq!(down_ys, [7, 8, 9, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11]);
+        assert_eq!(down_tops, [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+        let mut up_ys = Vec::new();
+        let mut up_tops = Vec::new();
+        for _ in 0..14 {
+            app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE))
+                .unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let (y, _) = sidebar_state(&terminal);
+            up_ys.push(y);
+            up_tops.push(app.review.as_ref().unwrap().sidebar_top.get());
+        }
+        assert_eq!(up_ys, [10, 9, 8, 7, 6, 5, 5, 5, 5, 5, 5, 5, 5, 6]);
+        assert_eq!(up_tops, [9, 9, 9, 9, 9, 9, 8, 7, 6, 5, 4, 3, 2, 0]);
+        let (_, final_top) = sidebar_state(&terminal);
+        assert!(final_top.contains("▾ src"), "{final_top:?}");
     }
 
     #[test]

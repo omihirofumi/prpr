@@ -351,6 +351,7 @@ pub struct ReviewState {
     pub search: Option<String>,
     /// File shown when the sidebar took focus, so returning to another file can start at its top.
     pub sidebar_origin: Option<usize>,
+    pub sidebar_top: std::cell::Cell<usize>,
     /// Whether the last draw used split view, which changes the order line movement follows.
     pub split: std::cell::Cell<bool>,
 }
@@ -1504,6 +1505,7 @@ impl App {
             marks: Vec::new(),
             search: None,
             sidebar_origin: None,
+            sidebar_top: std::cell::Cell::new(0),
             split: std::cell::Cell::new(false),
         });
         self.tab = PageTab::Diff;
