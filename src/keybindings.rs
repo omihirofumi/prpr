@@ -135,7 +135,7 @@ specs! {
     ("clear_selection", "Clear selection", D, [";"]),
     ("toggle_comments", "Toggle inline comments and notes", D, ["t"]),
     ("threads", "Read full comment threads", D, ["T"]),
-    ("reply_thread", "Reply to the review thread on this line", D, ["gr"]),
+    ("reply_thread", "Reply to the comment", D, ["gr"]),
     ("notes", "Manage local notes and replies", D, ["N"]),
     ("drafts", "Manage GitHub drafts / local notes", D, ["D"]),
     ("comment", "GitHub comment draft / local note", D, ["c"]),

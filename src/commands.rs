@@ -183,6 +183,13 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                 "Select numbered lines on one diff side",
             )
             .disabled_if(app.busy, busy),
+            Command::new(
+                "Reply to the comment",
+                "gr",
+                'r',
+                "respond answer comment thread note",
+            )
+            .action("reply_thread"),
         ]);
         if !local {
             commands.extend([
@@ -218,13 +225,6 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                     'D',
                     "saved edit delete",
                 ),
-                Command::new(
-                    "Reply to the GitHub review thread on this line",
-                    "gr",
-                    'r',
-                    "respond answer comment thread",
-                )
-                .action("reply_thread"),
                 Command::new(
                     "Write GitHub review summary",
                     "s",

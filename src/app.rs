@@ -2729,38 +2729,54 @@ impl App {
         }
     }
 
-    /// Opens a reply to the published review thread on the cursor line, restoring any saved draft.
+    /// Opens a reply to the thread on the cursor line, restoring any saved draft for a published one.
+    ///
+    /// When several threads share the line, the reply goes to the one displayed last.
     fn open_thread_reply(&mut self) -> Result<Action> {
         let Some(review) = &self.review else {
             return Ok(Action::None);
         };
-        if self.local_spec.is_some() || review.data.source.is_local() {
-            self.message("Replies need a GitHub PR; N replies to local notes", true);
-            return Ok(Action::None);
-        }
         let (Some(file), Some(row)) = (
             review.current_file(),
             review.current_lines().get(review.position()),
         ) else {
             return Ok(Action::None);
         };
-        let target = prpr::thread::threads(&review.data.comments)
+        let comments = review.comments();
+        let target = prpr::thread::threads(&comments)
             .into_iter()
-            .filter(|thread| {
+            .rfind(|thread| {
                 thread.matches_file(file)
                     && thread
                         .anchor()
                         .is_some_and(|(side, line)| prpr::thread::matches_anchor(row, &side, line))
             })
-            .max_by_key(|thread| thread.root.id)
             .map(|thread| (thread.root.id, thread.root.author.clone()));
         let Some((comment, author)) = target else {
             self.message(
-                "No review thread on this line; move to a line with a published comment",
+                "No thread on this line; move to a line with a comment or local note",
                 true,
             );
             return Ok(Action::None);
         };
+        if let Some(note) = review
+            .notes
+            .iter()
+            .find(|note| notes::comment_id(&note.id) == comment)
+        {
+            let mut anchor = note.anchor.clone();
+            anchor.body.clear();
+            self.dialog = Some(Dialog::Note {
+                anchor,
+                reply_to: Some(note.id.clone()),
+                input: TextInput::default(),
+            });
+            return Ok(Action::None);
+        }
+        if self.local_spec.is_some() || review.data.source.is_local() {
+            self.message("Replies to published comments need a GitHub PR", true);
+            return Ok(Action::None);
+        }
         let id = review.data.pr.id.clone();
         let text = store::reply_draft(&self.root, &id, comment)?;
         self.dialog = Some(Dialog::Reply {

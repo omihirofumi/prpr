@@ -1312,6 +1312,62 @@ fn local_review_keys_save_notes_reply_and_keep_github_submission_unavailable() {
     );
 }
 
+#[test]
+fn reply_key_continues_the_local_note_thread_on_the_cursor_line() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = App::new(directory.path().into(), false);
+    let mut data = app::demo_data();
+    data.source = prpr::model::ReviewSource::Local {
+        repository: directory.path().into(),
+        label: "jj diff".into(),
+    };
+    app.local_spec = Some(prpr::local::Spec::Jj {
+        repository: directory.path().into(),
+        revision: None,
+        from: None,
+        to: None,
+    });
+    app.loaded(data).unwrap();
+    let review = app.review.as_mut().unwrap();
+    review.positions[0] = review.lines[0]
+        .iter()
+        .position(|row| row.new_line.is_some())
+        .unwrap();
+    let write = |app: &mut App, text: &str| {
+        for character in text.chars() {
+            press(app, character).unwrap();
+        }
+        ctrl(app, 's').unwrap();
+    };
+    press(&mut app, 'c').unwrap();
+    write(&mut app, "flyway?");
+    for reply in ["Why push flyway too?", "CI publishes both images."] {
+        press(&mut app, 'g').unwrap();
+        press(&mut app, 'r').unwrap();
+        assert!(
+            matches!(
+                &app.dialog,
+                Some(Dialog::Note {
+                    reply_to: Some(_),
+                    ..
+                })
+            ),
+            "gr should reply to the local thread on this line"
+        );
+        write(&mut app, reply);
+    }
+    let notes = &app.review.as_ref().unwrap().notes;
+    assert_eq!(notes.len(), 3);
+    assert!(notes[1..].iter().all(|note| note.reply_to.is_some()));
+    let text = screen(&mut app);
+    let position = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing:\n{text}"))
+    };
+    assert!(position("flyway?") < position("Why push flyway too?"));
+    assert!(position("Why push flyway too?") < position("CI publishes both images."));
+}
+
 fn ctrl(app: &mut App, character: char) -> anyhow::Result<Action> {
     app.key(KeyEvent::new(
         KeyCode::Char(character),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     diff::DiffLine,
@@ -41,12 +41,14 @@ pub fn matches_anchor(line: &DiffLine, side: &Side, number: u32) -> bool {
         }
 }
 
+/// Groups comments into threads in the order of `comments`, since local note ids are hashes and say nothing about when a note was written.
 pub fn threads(comments: &[ReviewComment]) -> Vec<Thread<'_>> {
     let by_id: HashMap<_, _> = comments
         .iter()
         .map(|comment| (comment.id, comment))
         .collect();
-    let mut groups: BTreeMap<u64, Vec<&ReviewComment>> = BTreeMap::new();
+    let mut groups: Vec<(u64, Vec<&ReviewComment>)> = Vec::new();
+    let mut group_of: HashMap<u64, usize> = HashMap::new();
     for comment in comments {
         let mut current = comment;
         let mut seen = HashSet::new();
@@ -60,19 +62,20 @@ pub fn threads(comments: &[ReviewComment]) -> Vec<Thread<'_>> {
             };
             current = parent;
         }
-        groups.entry(current.id).or_default().push(comment);
+        let index = *group_of.entry(current.id).or_insert_with(|| {
+            groups.push((current.id, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(comment);
     }
     groups
         .into_iter()
-        .map(|(id, mut comments)| {
-            comments.sort_by_key(|comment| comment.id);
-            Thread {
-                root: by_id[&id],
-                replies: comments
-                    .into_iter()
-                    .filter(|comment| comment.id != id)
-                    .collect(),
-            }
+        .map(|(id, comments)| Thread {
+            root: by_id[&id],
+            replies: comments
+                .into_iter()
+                .filter(|comment| comment.id != id)
+                .collect(),
         })
         .collect()
 }
@@ -98,21 +101,30 @@ mod tests {
     }
 
     #[test]
-    fn replies_remain_with_the_root_regardless_of_input_order() {
+    fn threads_and_replies_keep_the_order_comments_were_written_in() {
         let comments = [
-            comment(3, Some(2)),
-            comment(1, None),
-            comment(2, Some(1)),
-            comment(4, None),
+            comment(90, None),
+            comment(7, None),
+            comment(50, Some(90)),
+            comment(3, Some(50)),
+            comment(60, Some(7)),
         ];
         let grouped = threads(&comments);
-        assert_eq!(grouped.len(), 2);
-        assert_eq!(grouped[0].root.id, 1);
+        assert_eq!(
+            grouped
+                .iter()
+                .map(|thread| thread.root.id)
+                .collect::<Vec<_>>(),
+            vec![90, 7]
+        );
         assert_eq!(
             grouped[0].replies.iter().map(|c| c.id).collect::<Vec<_>>(),
-            vec![2, 3]
+            vec![50, 3]
         );
-        assert_eq!(grouped[1].root.id, 4);
+        assert_eq!(
+            grouped[1].replies.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![60]
+        );
     }
 
     #[test]

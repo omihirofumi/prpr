@@ -529,7 +529,7 @@ fn thread_reply_targets_the_root_keeps_its_draft_and_posts_after_preview() {
         app.dialog.is_none(),
         "a line without a thread has nothing to reply to"
     );
-    assert!(app.status.contains("No review thread"), "{}", app.status);
+    assert!(app.status.contains("No thread"), "{}", app.status);
 
     app.navigate("src/client.rs", &prpr::model::Side::Right, 25)
         .unwrap();

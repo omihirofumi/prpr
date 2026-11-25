@@ -140,13 +140,16 @@ pub fn add(
     Ok(id)
 }
 
+/// The id a note carries as a [`ReviewComment`]; the top bit keeps it clear of GitHub's ids.
+pub fn comment_id(note: &str) -> u64 {
+    u64::from_str_radix(&local::digest(note.as_bytes()), 16).unwrap() | (1 << 63)
+}
+
 pub fn comments(notes: &[Note]) -> Vec<ReviewComment> {
-    let number =
-        |id: &str| u64::from_str_radix(&local::digest(id.as_bytes()), 16).unwrap() | (1 << 63);
     notes
         .iter()
         .map(|note| ReviewComment {
-            id: number(&note.id),
+            id: comment_id(&note.id),
             path: note.anchor.path.clone(),
             body: note.anchor.body.clone(),
             author: format!("{} · local", note.author),
@@ -164,7 +167,7 @@ pub fn comments(notes: &[Note]) -> Vec<ReviewComment> {
                 .start_side
                 .as_ref()
                 .map(|side| if *side == Side::Left { "LEFT" } else { "RIGHT" }.into()),
-            in_reply_to_id: note.reply_to.as_deref().map(number),
+            in_reply_to_id: note.reply_to.as_deref().map(comment_id),
         })
         .collect()
 }
