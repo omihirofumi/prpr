@@ -205,6 +205,15 @@ pub(crate) enum JobResult {
         generation: u64,
         result: Result<Vec<ReviewComment>>,
     },
+    Threads {
+        generation: u64,
+        result: Result<ReviewThreads>,
+    },
+    Resolved {
+        generation: u64,
+        root: u64,
+        result: Result<bool>,
+    },
     PrActivity {
         generation: u64,
         result: Result<PrActivity>,
@@ -734,6 +743,8 @@ pub fn run() -> Result<()> {
                 | JobResult::Overview { .. }
                 | JobResult::Diff { .. }
                 | JobResult::Comments { .. }
+                | JobResult::Threads { .. }
+                | JobResult::Resolved { .. }
                 | JobResult::PrActivity { .. }
                 | JobResult::AiReview { .. }
                 | JobResult::Analysis { .. }
@@ -1029,11 +1040,19 @@ pub(crate) fn apply_background(
                     app.comments_loading = true;
                     spawn_diff(sender, generation, metadata.clone());
                     spawn_activity(sender, generation, metadata.id.clone());
+                    let comments_sender = sender.clone();
+                    let comments_metadata = metadata.clone();
+                    thread::spawn(move || {
+                        let _ = comments_sender.send(JobResult::Comments {
+                            generation,
+                            result: github::load_comments(&comments_metadata),
+                        });
+                    });
                     let sender = sender.clone();
                     thread::spawn(move || {
-                        let _ = sender.send(JobResult::Comments {
+                        let _ = sender.send(JobResult::Threads {
                             generation,
-                            result: github::load_comments(&metadata),
+                            result: github::load_threads(&metadata.id),
                         });
                     });
                 }
@@ -1190,6 +1209,27 @@ pub(crate) fn apply_background(
                     Ok(analysis) => app::AiStatus::Ready(analysis),
                     Err(error) => app::AiStatus::Error(format!("{error:#}")),
                 };
+            }
+        }
+        JobResult::Threads { generation, result } => {
+            if generation != app.generation {
+                return None;
+            }
+            match result {
+                Ok(threads) => app.review_threads = threads,
+                Err(error) => app.message(
+                    format!("Thread resolution state could not be loaded: {error:#}. Threads show as open."),
+                    true,
+                ),
+            }
+        }
+        JobResult::Resolved {
+            generation,
+            root,
+            result,
+        } => {
+            if generation == app.generation {
+                app.thread_resolved(root, result);
             }
         }
         foreground => return Some(foreground),
@@ -1722,6 +1762,7 @@ fn dispatch(
             let data = app::demo_data();
             app.opened(overview_from_review(&data));
             app.accept_diff(data)?;
+            app.review_threads = app::demo_threads();
             if let Some(overview) = &mut app.overview {
                 overview.ai = app::AiStatus::Ready(sample_guide(&app::demo_data()));
                 overview.activity = app::ActivityStatus::Ready(app::demo_activity());
@@ -1828,6 +1869,21 @@ fn dispatch(
                 let _ = sender.send(JobResult::Replied {
                     id,
                     comment,
+                    result,
+                });
+            });
+        }
+        Action::Resolve {
+            thread,
+            root,
+            resolved,
+        } => {
+            let generation = app.generation;
+            thread::spawn(move || {
+                let result = github::set_thread_resolved(&thread, resolved);
+                let _ = sender.send(JobResult::Resolved {
+                    generation,
+                    root,
                     result,
                 });
             });

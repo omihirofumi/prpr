@@ -57,7 +57,7 @@ prpr diff --notes notes.json    # Open with notes an agent prepared
 
 Local reviews open directly in Diff. Use the same `j/k`, `gg/ge`, `[/]`, `v/x`, `+/-`, `F`, and `gf/e` controls as PR reviews. `Q` asks about selected lines or the current hunk; `E` explains it. `1` opens Overview with the change description; `2` opens AI Guide, where `a` prepares a structured reading guide. AI configuration is shared with PR reviews.
 
-Press `c` to write a local note on a line or range, then `Ctrl-s` to save. `N` lists notes: `c` replies, `o` jumps to the source, and `d` deletes the selected note and its replies. `t` toggles inline notes; `T` reads full threads. Local notes persist across restarts. After `r` refreshes a native `prpr diff` review, notes on changed files are marked outdated rather than attached to different code.
+Press `c` to write a local note on a line or range, then `Ctrl-s` to save. `}` and `{` step through the notes still open, and `gx` resolves the one on the cursor line. `N` lists them with every other comment: `c` replies, `Enter` jumps to the source, `x` resolves, and `d` deletes the selected note and its replies. `t` toggles inline notes. Local notes persist across restarts. After `r` refreshes a native `prpr diff` review, notes on changed files are marked outdated rather than attached to different code.
 
 `gf` opens the actual working file when it still matches the reviewed right-hand source. Removed lines, historical versions, and files edited since loading open a read-only snapshot instead. Binary or oversized files remain listed without text/AI context; text is limited to 2 MiB per side and 100000 lines. Local review does not require GitHub authentication and has no GitHub submission action.
 
@@ -161,7 +161,7 @@ In Diff:
 
 `Ctrl-s` inside the comment editor does not publish anything. The final preview's `Enter` is the publishing action.
 
-Press `t` to hide/show inline comments, `T` to read complete threads, and `V` to read published review summaries. On a line with a published thread, `gr` writes a reply: `Ctrl-s` previews it and `Enter` posts it to GitHub immediately, outside any pending review; `Esc` keeps the text as a draft for that thread. On a local note, `gr` adds a local reply instead. On a draft PR you can edit, `g R` (also "Mark PR ready for review" in the palette) asks for confirmation and then takes it out of draft, like `gh pr ready`; GitHub then notifies its requested reviewers. Press `#` to open another PR by number, `?` for the keyboard guide, or `q` to quit. After installing an update, restart the app to use the new version.
+Press `}` / `{` to step through the comments still open, `T` to list every comment, `t` to hide/show inline comments, and `V` to read published review summaries. On a line with a published thread, `gr` writes a reply: `Ctrl-s` previews it and `Enter` posts it to GitHub immediately, outside any pending review; `Esc` keeps the text as a draft for that thread. On a local note, `gr` adds a local reply instead. On a draft PR you can edit, `g R` (also "Mark PR ready for review" in the palette) asks for confirmation and then takes it out of draft, like `gh pr ready`; GitHub then notifies its requested reviewers. Press `#` to open another PR by number, `?` for the keyboard guide, or `q` to quit. After installing an update, restart the app to use the new version.
 
 To learn the controls without contacting GitHub, run `prpr --demo`. It starts on the PR list and offers a sample AI guide and sample answers, local drafts, and review previews. Source checkout and Helix opening require a real PR.
 
@@ -389,7 +389,7 @@ Conversations remain in memory for the current open PR revision; leaving the PR 
 
 Comments on deleted lines target the LEFT side; added and context-only ranges target the RIGHT side. Multiline comments must stay within one complete hunk on a single side; a selection containing both deleted and added lines cannot be submitted as one range. Both the displayed revision and comment coordinates are checked before submission. A changed PR head or diff base requires a refresh with `r`.
 
-`T` opens the full inline thread list, including outdated comments and comments outside the displayed patch. `V` shows published review summaries. `?` shows the keyboard guide. Long operation messages can be read with `!`.
+`T` lists every comment, including outdated ones and those outside the displayed patch; see [Working through comments](#working-through-comments). `V` shows published review summaries. `?` shows the keyboard guide. Long operation messages can be read with `!`.
 
 Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the top of the current file, `ge` to its end, and `gf` opens the selected source location in Helix. `v` toggles selection-extension mode; while active, movement extends the range and stays in the current file. Toggling `v` off retains the range until the next normal movement. `x` selects the current line, and repeated `x` presses extend downward. `X` selects whole-line bounds without adding another line. `;` or `Esc` clears the range. Starting a selection on a hunk header moves to a nearby numbered source line.
 
@@ -427,19 +427,21 @@ Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the
 | `+` / `-` | Expand 20 context lines / collapse current context |
 | `F` | Toggle full-file context |
 | `t` | Toggle inline comments, replies, and local drafts |
-| `T` / `V` | Full inline thread list / PR conversation and reviews |
-| `gr` | Reply to the comment on the cursor line |
+| `}` / `{` | Next / previous open comment, across files |
+| `T` / `V` | Comments list / PR conversation and reviews |
+| `j` / `k` onto a comment | Focus the comment card; then `r` reply, `x` resolve, `Enter` all actions |
+| `gr` / `gx` | Reply to / resolve or reopen the comment on the cursor line |
 | `#` | Open a PR by number in the selected repository |
 | `o` | Open the selected PR or saved item |
 | `w` / `e` | Check out the PR in this repository / open source in your editor |
-| `c` / `D` | Compose comment / manage saved drafts |
+| `c` / `D` | Compose comment / comments list starting at drafts |
 | `s` | Preview and submit review |
 | `u` | Recover a submission with an unknown result |
 | `!` / `?` | Operation details / keyboard guide |
 | `r` | Refresh inbox or current PR |
 | `Esc` / `q` | Clear a range, otherwise return to inbox / quit |
 
-The Hunk Review-inspired layout uses a compact file sidebar, separate hunk headers, and shaded addition/deletion rows. The selected source line is highlighted across its full width, with distinct selection colors for added and deleted lines. Comment counts remain visible when the inline threads are hidden. Toggling threads preserves the selected source line, including its comment and Helix coordinates. Long inline cards show a preview; use `T` to read the full published thread, or `D` and `o` to open the full draft.
+The Hunk Review-inspired layout uses a compact file sidebar, separate hunk headers, and shaded addition/deletion rows. The selected source line is highlighted across its full width, with distinct selection colors for added and deleted lines. Comment counts remain visible when the inline threads are hidden. Toggling threads preserves the selected source line, including its comment and Helix coordinates. Long inline cards show a preview; `T` shows the full thread, and `c` there edits a draft. Resolved threads collapse to a single `✓ resolved` row.
 
 The terminal needs at least 48 columns and 12 rows; 100 columns or more gives the diff more space. Paste is supported in comment, summary, and PR-number editors. Arrow keys, Home, End, Backspace, `Ctrl-h` (backspace), and Delete edit text.
 
@@ -456,6 +458,19 @@ Full-file context supports UTF-8 text without NUL bytes, up to 2 MiB and 100,000
 Expanded lines can be selected, opened in Helix, or used with `Q` / `E`. For selections within one displayed hunk, agent questions use the selected region and up to 20 nearby source rows. Selections spanning multiple hunks include those hunks and remain subject to the configured context budget. GitHub review drafts remain limited to the original patch's complete hunks.
 
 Press `B` in the PR list, Overview, or Diff to open the selected PR in your configured browser through GitHub CLI. The shortcut follows the selected repository and PR number. In text editors and the list filter, `B` remains ordinary text input.
+
+## Working through comments
+
+Every conversation on a review is one queue: published GitHub threads, local notes, and your unsent drafts. A thread is open until it is resolved. It **needs you** when the last word is someone else's, and is **waiting** when the last word is yours; your drafts stay open until you send the review.
+
+- Comments take the cursor like code lines do. `j` steps from a line into the comment cards under it and on to the next line; `k` steps back up through them. The focused card is highlighted instead of its line.
+- `}` and `{` move to the next or previous open comment, in sidebar file order and then diff order, wrapping around at the ends, and focus its card. The status line shows where you are, such as `Comment 2 of 5 · needs you · src/client.rs:25 · sam`. Visiting a comment shows inline comments if `t` hid them.
+- On a focused comment, `r` replies (or edits your draft), `x` resolves or reopens, and `Enter` shows everything you can do with it: reply, resolve or reopen, show the full thread, edit or delete a draft, or delete a note thread. Each menu choice has a letter (`r`, `x`, `v`, `e`, `d`), and the footer lists the keys while a comment is focused. `Enter` on a code line with comments focuses its first comment and opens the same menu; `gr` and `gx` on a line act on its focused comment, or on the last thread drawn there.
+- GitHub threads are resolved on GitHub immediately, as the Resolve conversation button does; local note threads are resolved on this computer.
+- The file sidebar shows `●N` next to a file with N unresolved threads when at least one needs you, and `○N` when all of them are waiting. `*N` still counts your drafts.
+- `T` (also `N` and `D`) lists every unresolved comment, grouped by file, starting at the cursor. The lower half shows the selected thread in full. `Enter` opens the same action menu with **Jump to the code** first; `o` jumps directly, `c` replies (or edits a draft), `x` resolves or reopens, `d` deletes a note thread or draft, `Tab` adds resolved threads, and `J` / `K` scroll the thread.
+
+Threads whose lines left the diff are listed as outdated: you can still read, reply to, and resolve them from the list, but `}` skips them. Resolved threads collapse to a single row in the diff. GitHub's resolution state loads alongside the comments; if it cannot be read, threads show as open and `gx` explains why.
 
 ## Commenting on the PR conversation
 
@@ -523,7 +538,7 @@ Use `V` to inspect published reviews and `T` to inspect inline comments, then pr
 ## Current limits
 
 - GitHub.com repositories only.
-- Unified diffs with single-line and multiline range comments. Existing threads can be read and replied to; resolving a thread is not yet supported, and outdated threads have no line to reply from. PR conversation comments are read-only.
+- Unified diffs with single-line and multiline range comments. Existing threads can be read, replied to, and resolved; outdated GitHub threads are answered from the comments list (`T`), and outdated local notes cannot take new replies. PR conversation comments are read-only.
 - No textual review for binary files or files whose patch GitHub omits. Malformed or truncated hunks remain visible but cannot receive comments.
 - Merge, suggestion application, and CI-log viewing are outside the review workflow.
 - Working-copy edits are preserved, but the app does not offer to reset them.

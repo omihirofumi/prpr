@@ -9,6 +9,7 @@ use prpr::{
     assistant::{self, Chat},
     context::{self, FileContext, FullFile},
     diff::{self, DiffLine, LineKind},
+    inbox,
     keybindings::{self, Stroke, View},
     local,
     model::*,
@@ -119,6 +120,24 @@ impl TextInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentAction {
+    Jump,
+    Reply,
+    Resolve,
+    ShowThread,
+    Edit,
+    Delete,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionChoice {
+    pub label: String,
+    pub key: char,
+    pub action: CommentAction,
+    pub item: inbox::Item,
+}
+
 pub enum Dialog {
     Palette {
         input: TextInput,
@@ -162,8 +181,19 @@ pub enum Dialog {
         reply_to: Option<String>,
         input: TextInput,
     },
-    Notes {
+    /// Every GitHub thread, local note, and draft; `all` adds resolved ones.
+    Comments {
         selected: usize,
+        all: bool,
+        /// Scroll offset of the selected thread's full text.
+        scroll: u16,
+    },
+    /// What can be done with the comments on the cursor line or the one picked in the list.
+    CommentActions {
+        choices: Vec<ActionChoice>,
+        selected: usize,
+        /// The list the menu was opened from, restored when it closes.
+        back: Option<Box<Dialog>>,
     },
     /// Keyboard focus is in the AI chat panel's input.
     Ask,
@@ -193,12 +223,6 @@ pub enum Dialog {
     },
     AiReview {
         scroll: u16,
-    },
-    Threads {
-        scroll: u16,
-    },
-    Drafts {
-        selected: usize,
     },
     Compose {
         draft: DraftComment,
@@ -354,6 +378,7 @@ pub struct ReviewState {
     pub sidebar_top: std::cell::Cell<usize>,
     /// Whether the last draw used split view, which changes the order line movement follows.
     pub split: std::cell::Cell<bool>,
+    pub card: Option<CardFocus>,
 }
 
 /// Diff scroll position, updated while drawing so it follows the rendered row layout.
@@ -376,6 +401,22 @@ pub enum Follow {
     Step,
     /// The cursor keeps its screen row, as paging does.
     Page,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Line(usize),
+    /// A line's comment card, by its position among that line's cards.
+    Card(usize, usize),
+}
+
+/// A comment card that holds the diff cursor, valid while the cursor stays on its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardFocus {
+    pub file: usize,
+    pub line: usize,
+    /// Position among the line's cards: its threads first, then its drafts.
+    pub index: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -427,6 +468,125 @@ impl ReviewState {
             bail!("Note range is outside the visible source; expand its context first");
         }
         Ok(())
+    }
+
+    /// The focused card on the cursor line, if comments are shown.
+    pub fn focused_card(&self) -> Option<usize> {
+        let card = self.card?;
+        (self.show_comments
+            && card.file == self.selected_file
+            && card.line == self.position()
+            && card.index < self.cards_at(card.line))
+        .then_some(card.index)
+    }
+
+    /// Number of comment cards drawn under a line of the current file.
+    pub fn cards_at(&self, line: usize) -> usize {
+        self.card_counts().get(line).copied().unwrap_or(0)
+    }
+
+    /// Cards per line of the current file, each counted under the first row its anchor matches.
+    fn card_counts(&self) -> Vec<usize> {
+        let lines = self.current_lines();
+        let mut counts = vec![0; lines.len()];
+        let Some(file) = self.current_file() else {
+            return counts;
+        };
+        let comments = self.comments();
+        let threads = prpr::thread::threads(&comments);
+        let anchors = threads
+            .iter()
+            .filter(|thread| thread.matches_file(file))
+            .filter_map(|thread| thread.anchor())
+            .chain(
+                self.drafts
+                    .iter()
+                    .filter(|draft| draft.path == file.filename)
+                    .map(|draft| (draft.side.clone(), draft.line)),
+            );
+        for (side, number) in anchors {
+            if let Some(line) = lines
+                .iter()
+                .position(|row| prpr::thread::matches_anchor(row, &side, number))
+            {
+                counts[line] += 1;
+            }
+        }
+        counts
+    }
+
+    fn focus_card(&mut self, line: usize, index: usize) {
+        self.card = Some(CardFocus {
+            file: self.selected_file,
+            line,
+            index,
+        });
+        if !self.selection.is_some_and(|selection| selection.extending) {
+            self.selection = None;
+        }
+    }
+
+    /// Cursor stops in screen order; in split view a row's cards follow both of its halves.
+    fn stops(&self, counts: &[usize]) -> Vec<Stop> {
+        let lines = self.current_lines();
+        let rows = if self.split.get() {
+            diff::split_pairs(lines)
+                .into_iter()
+                .map(|(left, right)| {
+                    [left, right.filter(|right| Some(*right) != left)]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                })
+                .collect()
+        } else {
+            (0..lines.len()).map(|line| vec![line]).collect::<Vec<_>>()
+        };
+        let mut stops = Vec::new();
+        for row in rows {
+            stops.extend(row.iter().map(|&line| Stop::Line(line)));
+            for &line in &row {
+                let count = counts.get(line).copied().unwrap_or(0);
+                stops.extend((0..count).map(|index| Stop::Card(line, index)));
+            }
+        }
+        stops
+    }
+
+    /// Moves to the next or previous stop, so comment cards take the cursor like lines do.
+    fn step(&mut self, forward: bool) {
+        let extending = self.selection.is_some_and(|selection| selection.extending);
+        let counts = if self.show_comments && !extending {
+            self.card_counts()
+        } else {
+            Vec::new()
+        };
+        let stops = self.stops(&counts);
+        let line = self.position();
+        let here = self
+            .focused_card()
+            .map_or(Stop::Line(line), |index| Stop::Card(line, index));
+        let Some(at) = stops.iter().position(|stop| *stop == here) else {
+            self.card = None;
+            self.move_line(if forward { 1 } else { -1 });
+            return;
+        };
+        let next = if forward {
+            stops.get(at + 1)
+        } else {
+            at.checked_sub(1).and_then(|at| stops.get(at))
+        };
+        match next {
+            Some(&Stop::Line(line)) => {
+                self.card = None;
+                self.go_to_line(line);
+            }
+            Some(&Stop::Card(line, index)) => {
+                self.go_to_line(line);
+                self.focus_card(line, index);
+            }
+            None => self.go_to_line(line),
+        }
     }
 
     pub fn current_file(&self) -> Option<&ChangedFile> {
@@ -744,13 +904,17 @@ impl ReviewState {
     }
 
     fn move_line(&mut self, delta: isize) {
+        self.go_to_line(self.line_after(delta));
+    }
+
+    fn go_to_line(&mut self, line: usize) {
         if self.positions.is_empty() {
             return;
         }
         if !self.selection.is_some_and(|selection| selection.extending) {
             self.selection = None;
         }
-        self.positions[self.selected_file] = self.line_after(delta);
+        self.positions[self.selected_file] = line;
     }
 
     /// Unified order in unified view; in split view, row by row with the left half first.
@@ -1198,6 +1362,12 @@ pub enum Action {
         body: String,
     },
     MarkReady(PrId),
+    /// Resolve or reopen a GitHub review thread, identified for the UI by its first comment.
+    Resolve {
+        thread: String,
+        root: u64,
+        resolved: bool,
+    },
     Prepare {
         pr: PullRequest,
         open_editor: Option<Box<EditorTarget>>,
@@ -1274,6 +1444,8 @@ pub struct App {
     pub filtering: bool,
     pub search_prompt: Option<TextInput>,
     pub demo: bool,
+    /// GitHub's resolution state for the open PR's threads; empty until it loads.
+    pub review_threads: ReviewThreads,
 }
 
 impl App {
@@ -1324,6 +1496,7 @@ impl App {
             filtering: false,
             search_prompt: None,
             demo,
+            review_threads: ReviewThreads::default(),
         }
     }
 
@@ -1348,6 +1521,7 @@ impl App {
             },
         });
         self.review = None;
+        self.review_threads = ReviewThreads::default();
         self.tab = if self.open_on_diff {
             PageTab::Diff
         } else {
@@ -1397,6 +1571,7 @@ impl App {
         self.open_on_diff = false;
         self.chat = Chat::default();
         self.review = None;
+        self.review_threads = ReviewThreads::default();
         self.diff_loading = false;
         self.diff_error = None;
         self.comments_loading = false;
@@ -1507,6 +1682,7 @@ impl App {
             sidebar_origin: None,
             sidebar_top: std::cell::Cell::new(0),
             split: std::cell::Cell::new(false),
+            card: None,
         });
         self.tab = PageTab::Diff;
         self.goto_pending = false;
@@ -1721,6 +1897,47 @@ impl App {
         if id == "reply_thread" {
             return self.open_thread_reply();
         }
+        let in_diff = self.review.is_some() && self.binding_view() == View::Diff;
+        match id {
+            "next_comment" | "previous_comment" if in_diff => {
+                self.jump_comment(id == "next_comment");
+                return Ok(Action::None);
+            }
+            "resolve_thread" if in_diff => return self.resolve_cursor_thread(),
+            "focus_diff"
+                if in_diff
+                    && self
+                        .review
+                        .as_ref()
+                        .is_some_and(|review| review.focus == Focus::Diff) =>
+            {
+                if let Some(item) = self.focused_item() {
+                    self.open_actions(&[item], None);
+                    return Ok(Action::None);
+                }
+                let items = self.cursor_items();
+                if let Some(first) = items.first() {
+                    let review = self.review.as_mut().unwrap();
+                    let line = review.position();
+                    review.focus_card(line, 0);
+                    self.open_actions(std::slice::from_ref(first), None);
+                    return Ok(Action::None);
+                }
+                let next = self.shortcut("next_comment");
+                self.message(
+                    format!(
+                        "No comment on this line. c writes one; {next} goes to the next open one."
+                    ),
+                    false,
+                );
+                return Ok(Action::None);
+            }
+            "threads" | "notes" | "drafts" if in_diff => {
+                self.open_comments();
+                return Ok(Action::None);
+            }
+            _ => {}
+        }
         if id == "ready_for_review" {
             return Ok(self.open_ready_for_review());
         }
@@ -1830,6 +2047,24 @@ impl App {
                     self.message(text, !found);
                     return Ok(Action::None);
                 }
+            }
+        }
+        if self.pending_keys.is_empty()
+            && self.binding_view() == View::Diff
+            && !Stroke::from_event(key).modified()
+            && let Some(item) = self.focused_item()
+        {
+            match key.code {
+                KeyCode::Char('r') => return self.write_on(&item),
+                KeyCode::Char('x') => {
+                    let inbox::Target::Thread(root) = item.target else {
+                        bail!(
+                            "A draft is sent with your review; Enter shows how to edit or delete it"
+                        );
+                    };
+                    return self.toggle_resolved(root);
+                }
+                _ => {}
             }
         }
         if !self.pending_keys.is_empty() && Stroke::from_event(key).is_escape() {
@@ -2199,7 +2434,7 @@ impl App {
                     review.move_file(1);
                 } else {
                     review.viewport.follow.set(Follow::Step);
-                    review.move_line(1);
+                    review.step(true);
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
@@ -2207,7 +2442,7 @@ impl App {
                     review.move_file(-1);
                 } else {
                     review.viewport.follow.set(Follow::Step);
-                    review.move_line(-1);
+                    review.step(false);
                 }
             }
             KeyCode::Char('n') => review.move_file(1),
@@ -2285,8 +2520,10 @@ impl App {
                 );
             }
             KeyCode::Char('b') => self.dialog = Some(Dialog::Description { scroll: 0 }),
-            KeyCode::Char('t') => review.show_comments = !review.show_comments,
-            KeyCode::Char('T') => self.dialog = Some(Dialog::Threads { scroll: 0 }),
+            KeyCode::Char('t') => {
+                review.show_comments = !review.show_comments;
+                review.card = None;
+            }
             KeyCode::Char('v') => review.toggle_selection()?,
             KeyCode::Char('x') => {
                 review.viewport.follow.set(Follow::Step);
@@ -2328,11 +2565,6 @@ impl App {
                     self.message("There is no unresolved submission for this PR", false);
                 }
             }
-            KeyCode::Char('N') => self.dialog = Some(Dialog::Notes { selected: 0 }),
-            KeyCode::Char('D') if review.data.source.is_local() => {
-                self.dialog = Some(Dialog::Notes { selected: 0 })
-            }
-            KeyCode::Char('D') => self.dialog = Some(Dialog::Drafts { selected: 0 }),
             KeyCode::Char('C') if !self.busy => {
                 let anchor = review.comment_target(true)?;
                 self.dialog = Some(Dialog::Note {
@@ -2733,17 +2965,32 @@ impl App {
     ///
     /// When several threads share the line, the reply goes to the one displayed last.
     fn open_thread_reply(&mut self) -> Result<Action> {
-        let Some(review) = &self.review else {
+        if self.review.is_none() {
+            return Ok(Action::None);
+        }
+        let Some(root) = self.cursor_thread() else {
+            self.message(
+                "No thread on this line; move to a line with a comment or local note",
+                true,
+            );
             return Ok(Action::None);
         };
-        let (Some(file), Some(row)) = (
-            review.current_file(),
-            review.current_lines().get(review.position()),
-        ) else {
-            return Ok(Action::None);
-        };
+        self.reply_to(root)
+    }
+
+    /// The thread shown last on the cursor line, which `gr` and the resolve shortcut act on.
+    fn cursor_thread(&self) -> Option<u64> {
+        if let Some(item) = self.focused_item() {
+            return match item.target {
+                inbox::Target::Thread(root) => Some(root),
+                inbox::Target::Draft(_) => None,
+            };
+        }
+        let review = self.review.as_ref()?;
+        let file = review.current_file()?;
+        let row = review.current_lines().get(review.position())?;
         let comments = review.comments();
-        let target = prpr::thread::threads(&comments)
+        prpr::thread::threads(&comments)
             .into_iter()
             .rfind(|thread| {
                 thread.matches_file(file)
@@ -2751,19 +2998,19 @@ impl App {
                         .anchor()
                         .is_some_and(|(side, line)| prpr::thread::matches_anchor(row, &side, line))
             })
-            .map(|thread| (thread.root.id, thread.root.author.clone()));
-        let Some((comment, author)) = target else {
-            self.message(
-                "No thread on this line; move to a line with a comment or local note",
-                true,
-            );
-            return Ok(Action::None);
-        };
+            .map(|thread| thread.root.id)
+    }
+
+    fn reply_to(&mut self, root: u64) -> Result<Action> {
+        let review = self.review.as_ref().unwrap();
         if let Some(note) = review
             .notes
             .iter()
-            .find(|note| notes::comment_id(&note.id) == comment)
+            .find(|note| notes::comment_id(&note.id) == root)
         {
+            if note.outdated {
+                bail!("This note is outdated; add a note on the current source instead");
+            }
             let mut anchor = note.anchor.clone();
             anchor.body.clear();
             self.dialog = Some(Dialog::Note {
@@ -2777,21 +3024,433 @@ impl App {
             self.message("Replies to published comments need a GitHub PR", true);
             return Ok(Action::None);
         }
+        let author = review
+            .data
+            .comments
+            .iter()
+            .find(|comment| comment.id == root)
+            .map(|comment| comment.author.clone())
+            .unwrap_or_default();
         let id = review.data.pr.id.clone();
-        let text = store::reply_draft(&self.root, &id, comment)?;
+        let text = store::reply_draft(&self.root, &id, root)?;
         self.dialog = Some(Dialog::Reply {
             id,
-            comment,
+            comment: root,
             author,
             input: TextInput::new(text),
         });
         Ok(Action::None)
     }
 
+    /// Every thread, note, and draft in the open review, in queue order.
+    pub fn comment_items(&self) -> Vec<inbox::Item> {
+        let Some(review) = &self.review else {
+            return Vec::new();
+        };
+        let viewer = self.review_threads.viewer.as_str();
+        let resolved = self.resolved_threads();
+        inbox::items(
+            &review.data.files,
+            &review.lines,
+            &review.comments(),
+            &review.drafts,
+            |id| resolved.contains(&id),
+            |author| {
+                author == OWN_NOTE_AUTHOR
+                    || (!viewer.is_empty() && author.eq_ignore_ascii_case(viewer))
+            },
+        )
+    }
+
+    /// First-comment ids of the resolved GitHub threads and local note threads.
+    pub fn resolved_threads(&self) -> std::collections::HashSet<u64> {
+        let notes = self.review.iter().flat_map(|review| &review.notes);
+        self.review_threads
+            .threads
+            .iter()
+            .filter(|(_, thread)| thread.resolved)
+            .map(|(id, _)| *id)
+            .chain(
+                notes
+                    .filter(|note| note.resolved)
+                    .map(|note| notes::comment_id(&note.id)),
+            )
+            .collect()
+    }
+
+    fn filtered_comments(&self, all: bool) -> Vec<inbox::Item> {
+        self.comment_items()
+            .into_iter()
+            .filter(|item| all || item.status != inbox::Status::Resolved)
+            .collect()
+    }
+
+    /// The rows of the open comments list.
+    pub fn listed_comments(&self) -> Vec<inbox::Item> {
+        let all = matches!(self.dialog, Some(Dialog::Comments { all: true, .. }));
+        self.filtered_comments(all)
+    }
+
+    /// Opens the list at the first comment at or after the cursor, so it starts where you are.
+    fn open_comments(&mut self) {
+        let listed = self.filtered_comments(false);
+        let here = self
+            .review
+            .as_ref()
+            .map(|review| (review.selected_file, review.position()));
+        let selected = here
+            .and_then(|here| {
+                listed
+                    .iter()
+                    .position(|item| item.file.zip(item.position).is_some_and(|at| at >= here))
+            })
+            .unwrap_or(0);
+        self.dialog = Some(Dialog::Comments {
+            selected,
+            all: false,
+            scroll: 0,
+        });
+    }
+
+    fn visit(&mut self, item: &inbox::Item) -> Result<()> {
+        let (Some(file), Some(position)) = (item.file, item.position) else {
+            bail!("This comment's line is not in the current diff");
+        };
+        let review = self.review.as_mut().unwrap();
+        if file != review.selected_file {
+            review.horizontal = 0;
+        }
+        review.selected_file = file;
+        review.positions[file] = position;
+        review.focus = Focus::Diff;
+        review.selection = None;
+        review.show_comments = true;
+        review.viewport.follow.set(Follow::Jump);
+        self.tab = PageTab::Diff;
+        self.dialog = None;
+        let index = self
+            .cursor_items()
+            .iter()
+            .position(|other| other.target == item.target);
+        let review = self.review.as_mut().unwrap();
+        review.card = index.map(|index| CardFocus {
+            file,
+            line: position,
+            index,
+        });
+        Ok(())
+    }
+
+    fn jump_comment(&mut self, forward: bool) {
+        let items = self.comment_items();
+        let Some(review) = &self.review else {
+            return;
+        };
+        let here = (review.selected_file, review.position());
+        let Some(index) = inbox::step(&items, here, forward) else {
+            let list = self.shortcut("threads");
+            self.message(
+                format!("No open comments. {list} lists them, and Tab there adds resolved ones."),
+                false,
+            );
+            return;
+        };
+        let item = &items[index];
+        let open = items.iter().filter(|item| item.stop().is_some()).count();
+        let rank = items[..=index]
+            .iter()
+            .filter(|item| item.stop().is_some())
+            .count();
+        if self.visit(item).is_ok() {
+            self.message(
+                format!(
+                    "Comment {rank} of {open} · {} · {}:{} · {}",
+                    item.status.label(),
+                    item.path,
+                    item.line_label,
+                    item.author
+                ),
+                false,
+            );
+        }
+    }
+
+    fn resolve_cursor_thread(&mut self) -> Result<Action> {
+        match self.cursor_thread() {
+            Some(root) => self.toggle_resolved(root),
+            None => {
+                self.message(
+                    "No thread on this line; move to a line with a comment or local note",
+                    true,
+                );
+                Ok(Action::None)
+            }
+        }
+    }
+
+    /// Resolves an open thread or reopens a resolved one; GitHub threads change through a background job.
+    fn toggle_resolved(&mut self, root: u64) -> Result<Action> {
+        let review = self.review.as_mut().unwrap();
+        if let Some(index) = review
+            .notes
+            .iter()
+            .position(|note| notes::comment_id(&note.id) == root)
+        {
+            let mut notes = review.notes.clone();
+            notes[index].resolved = !notes[index].resolved;
+            let resolved = notes[index].resolved;
+            notes::update(&self.root, &review.data, &review.notes, &notes)?;
+            review.notes = notes;
+            self.message(
+                if resolved {
+                    "Note thread resolved."
+                } else {
+                    "Note thread reopened."
+                },
+                false,
+            );
+            return Ok(Action::None);
+        }
+        let Some(state) = self.review_threads.threads.get_mut(&root) else {
+            bail!("GitHub has not reported this thread's state yet; press r to refresh");
+        };
+        let resolved = !state.resolved;
+        if self.demo {
+            state.resolved = resolved;
+            self.message(
+                "Demo: the thread changed here only. Nothing was sent to GitHub.",
+                false,
+            );
+            return Ok(Action::None);
+        }
+        let thread = state.id.clone();
+        self.message(
+            if resolved {
+                "Resolving the thread on GitHub…"
+            } else {
+                "Reopening the thread on GitHub…"
+            },
+            false,
+        );
+        Ok(Action::Resolve {
+            thread,
+            root,
+            resolved,
+        })
+    }
+
+    pub fn thread_resolved(&mut self, root: u64, result: Result<bool>) {
+        match result {
+            Ok(resolved) => {
+                if let Some(state) = self.review_threads.threads.get_mut(&root) {
+                    state.resolved = resolved;
+                }
+                self.message(
+                    if resolved {
+                        "Thread resolved on GitHub."
+                    } else {
+                        "Thread reopened on GitHub."
+                    },
+                    false,
+                );
+            }
+            Err(error) => self.message(format!("The thread did not change: {error:#}"), true),
+        }
+    }
+
+    /// The thread or draft whose card holds the cursor.
+    pub fn focused_item(&self) -> Option<inbox::Item> {
+        let index = self.review.as_ref()?.focused_card()?;
+        self.cursor_items().into_iter().nth(index)
+    }
+
+    /// Threads and drafts shown on the cursor line.
+    pub fn cursor_items(&self) -> Vec<inbox::Item> {
+        let Some(review) = &self.review else {
+            return Vec::new();
+        };
+        let here = (Some(review.selected_file), Some(review.position()));
+        self.comment_items()
+            .into_iter()
+            .filter(|item| (item.file, item.position) == here)
+            .collect()
+    }
+
+    fn action_choices(&self, items: &[inbox::Item], from_list: bool) -> Vec<ActionChoice> {
+        let review = self.review.as_ref().unwrap();
+        let viewer = self.review_threads.viewer.as_str();
+        let mut choices = Vec::new();
+        let mut push = |item: &inbox::Item, key, action, label: String| {
+            choices.push(ActionChoice {
+                label,
+                key,
+                action,
+                item: item.clone(),
+            })
+        };
+        for item in items {
+            if from_list && item.position.is_some() {
+                push(item, 'o', CommentAction::Jump, "Jump to the code".into());
+            }
+            match item.target {
+                inbox::Target::Thread(root) => {
+                    let note = review
+                        .notes
+                        .iter()
+                        .any(|note| notes::comment_id(&note.id) == root);
+                    let whom = if item.author == OWN_NOTE_AUTHOR {
+                        "your note".to_owned()
+                    } else if !viewer.is_empty() && item.author.eq_ignore_ascii_case(viewer) {
+                        "your comment".to_owned()
+                    } else {
+                        item.author.trim_end_matches(" · local").to_owned()
+                    };
+                    push(item, 'r', CommentAction::Reply, format!("Reply to {whom}"));
+                    let resolve = if item.status == inbox::Status::Resolved {
+                        "Reopen"
+                    } else {
+                        "Resolve"
+                    };
+                    push(item, 'x', CommentAction::Resolve, resolve.into());
+                    if !from_list {
+                        push(
+                            item,
+                            'v',
+                            CommentAction::ShowThread,
+                            "Show the full thread".into(),
+                        );
+                    }
+                    if note {
+                        push(
+                            item,
+                            'd',
+                            CommentAction::Delete,
+                            "Delete the note thread".into(),
+                        );
+                    }
+                }
+                inbox::Target::Draft(_) => {
+                    push(item, 'e', CommentAction::Edit, "Edit the draft".into());
+                    push(item, 'd', CommentAction::Delete, "Delete the draft".into());
+                }
+            }
+        }
+        choices
+    }
+
+    fn open_actions(&mut self, items: &[inbox::Item], back: Option<Box<Dialog>>) {
+        let choices = self.action_choices(items, back.is_some());
+        self.dialog = Some(Dialog::CommentActions {
+            choices,
+            selected: 0,
+            back,
+        });
+    }
+
+    fn run_choice(&mut self, choice: ActionChoice, back: Option<Box<Dialog>>) -> Result<Action> {
+        let item = &choice.item;
+        let root = match item.target {
+            inbox::Target::Thread(root) => Some(root),
+            inbox::Target::Draft(_) => None,
+        };
+        match choice.action {
+            CommentAction::Jump => {
+                self.visit(item)?;
+                Ok(Action::None)
+            }
+            CommentAction::Reply => self.reply_to(root.unwrap()),
+            CommentAction::Edit => self.write_on(item),
+            CommentAction::Resolve => {
+                self.dialog = back.map(|back| *back);
+                self.toggle_resolved(root.unwrap())
+            }
+            CommentAction::Delete => {
+                self.dialog = back.map(|back| *back);
+                self.delete_item(item)?;
+                Ok(Action::None)
+            }
+            CommentAction::ShowThread => {
+                let all = item.status == inbox::Status::Resolved;
+                let selected = self
+                    .filtered_comments(all)
+                    .iter()
+                    .position(|other| other.target == item.target)
+                    .unwrap_or(0);
+                self.dialog = Some(Dialog::Comments {
+                    selected,
+                    all,
+                    scroll: 0,
+                });
+                Ok(Action::None)
+            }
+        }
+    }
+
+    fn write_on(&mut self, item: &inbox::Item) -> Result<Action> {
+        match item.target {
+            inbox::Target::Thread(root) => self.reply_to(root),
+            inbox::Target::Draft(index) => {
+                let review = self.review.as_ref().unwrap();
+                let draft = review.drafts[index].clone();
+                let input = TextInput::new(draft.body.clone());
+                self.dialog = Some(Dialog::Compose {
+                    draft,
+                    editing: Some(index),
+                    input,
+                });
+                Ok(Action::None)
+            }
+        }
+    }
+
+    fn delete_item(&mut self, item: &inbox::Item) -> Result<()> {
+        let review = self.review.as_mut().unwrap();
+        match item.target {
+            inbox::Target::Thread(root) => {
+                let Some(note) = review
+                    .notes
+                    .iter()
+                    .find(|note| notes::comment_id(&note.id) == root)
+                else {
+                    bail!("Published comments can only be deleted on GitHub");
+                };
+                let mut removed = std::collections::HashSet::from([note.id.clone()]);
+                loop {
+                    let found = removed.len();
+                    for note in &review.notes {
+                        if note
+                            .reply_to
+                            .as_ref()
+                            .is_some_and(|parent| removed.contains(parent))
+                        {
+                            removed.insert(note.id.clone());
+                        }
+                    }
+                    if removed.len() == found {
+                        break;
+                    }
+                }
+                let mut notes = review.notes.clone();
+                notes.retain(|note| !removed.contains(&note.id));
+                notes::update(&self.root, &review.data, &review.notes, &notes)?;
+                review.notes = notes;
+            }
+            inbox::Target::Draft(index) => {
+                ensure!(!self.busy, "Wait for the current GitHub request to finish");
+                let mut drafts = review.drafts.clone();
+                drafts.remove(index);
+                store::save(&self.root, &review.data.pr, &drafts)?;
+                review.drafts = drafts;
+            }
+        }
+        Ok(())
+    }
+
     fn dialog_key(&mut self, key: KeyEvent) -> Result<Action> {
         let dialog = self.dialog.take().unwrap();
         if key.code == KeyCode::Esc {
             match dialog {
+                Dialog::CommentActions { back, .. } => self.dialog = back.map(|back| *back),
                 Dialog::Reply {
                     id, comment, input, ..
                 } => {
@@ -3117,10 +3776,6 @@ impl App {
                 scroll_key(&mut scroll, key);
                 Some(Dialog::AiReview { scroll })
             }
-            Dialog::Threads { mut scroll } => {
-                scroll_key(&mut scroll, key);
-                Some(Dialog::Threads { scroll })
-            }
             Dialog::Note {
                 mut anchor,
                 reply_to,
@@ -3154,97 +3809,117 @@ impl App {
                     })
                 }
             }
-            Dialog::Notes { mut selected } => {
-                let review = self.review.as_mut().unwrap();
-                match key.code {
+            Dialog::CommentActions {
+                choices,
+                mut selected,
+                back,
+            } => {
+                let last = choices.len().saturating_sub(1);
+                let chosen = match key.code {
                     KeyCode::Char('j') | KeyCode::Down => {
-                        selected = (selected + 1).min(review.notes.len().saturating_sub(1))
+                        selected = (selected + 1).min(last);
+                        None
                     }
-                    KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Char('d') if selected < review.notes.len() => {
-                        let id = review.notes[selected].id.clone();
-                        let mut notes = review.notes.clone();
-                        let mut removed = std::collections::HashSet::from([id]);
-                        loop {
-                            let old_len = removed.len();
-                            for note in &notes {
-                                if note
-                                    .reply_to
-                                    .as_ref()
-                                    .is_some_and(|id| removed.contains(id))
-                                {
-                                    removed.insert(note.id.clone());
-                                }
-                            }
-                            if removed.len() == old_len {
-                                break;
-                            }
-                        }
-                        notes.retain(|note| !removed.contains(&note.id));
-                        notes::update(&self.root, &review.data, &review.notes, &notes)?;
-                        review.notes = notes;
-                        selected = selected.min(review.notes.len().saturating_sub(1));
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        None
                     }
-                    KeyCode::Char('c') if selected < review.notes.len() => {
-                        let note = &review.notes[selected];
-                        if note.outdated {
-                            bail!(
-                                "This note is outdated; add a note on the current source instead"
-                            );
-                        }
-                        let mut anchor = note.anchor.clone();
-                        anchor.body.clear();
-                        self.dialog = Some(Dialog::Note {
-                            anchor,
-                            reply_to: Some(note.id.clone()),
-                            input: TextInput::default(),
-                        });
-                        return Ok(Action::None);
-                    }
-                    KeyCode::Char('o') | KeyCode::Enter if selected < review.notes.len() => {
-                        let note = review.notes[selected].clone();
-                        if note.outdated {
-                            bail!("This note is outdated");
-                        }
-                        self.navigate(&note.anchor.path, &note.anchor.side, note.anchor.line)?;
-                        return Ok(Action::None);
-                    }
-                    _ => {}
+                    KeyCode::Enter => Some(selected),
+                    KeyCode::Char(letter) => (selected..choices.len())
+                        .chain(0..selected)
+                        .find(|&index| choices[index].key == letter),
+                    _ => None,
+                };
+                if let Some(index) = chosen.filter(|&index| index < choices.len()) {
+                    let choice = choices[index].clone();
+                    return self.run_choice(choice, back);
                 }
-                Some(Dialog::Notes { selected })
+                Some(Dialog::CommentActions {
+                    choices,
+                    selected,
+                    back,
+                })
             }
-            Dialog::Drafts { mut selected } => {
-                let review = self.review.as_mut().unwrap();
+            Dialog::Comments {
+                mut selected,
+                mut all,
+                mut scroll,
+            } => {
+                let listed = self.filtered_comments(all);
+                selected = selected.min(listed.len().saturating_sub(1));
+                let item = listed.get(selected).cloned();
                 match key.code {
                     KeyCode::Char('j') | KeyCode::Down => {
-                        selected = (selected + 1).min(review.drafts.len().saturating_sub(1))
+                        selected = (selected + 1).min(listed.len().saturating_sub(1));
+                        scroll = 0;
                     }
-                    KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Char('d') if !self.busy && selected < review.drafts.len() => {
-                        let mut drafts = review.drafts.clone();
-                        drafts.remove(selected);
-                        if let Err(error) = store::save(&self.root, &review.data.pr, &drafts) {
-                            self.dialog = Some(Dialog::Drafts { selected });
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        scroll = 0;
+                    }
+                    KeyCode::Char('J') | KeyCode::PageDown => scroll = scroll.saturating_add(3),
+                    KeyCode::Char('K') | KeyCode::PageUp => scroll = scroll.saturating_sub(3),
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        all = !all;
+                        let listed = self.filtered_comments(all);
+                        selected = item
+                            .and_then(|item| {
+                                listed.iter().position(|other| other.target == item.target)
+                            })
+                            .unwrap_or(0);
+                        scroll = 0;
+                    }
+                    KeyCode::Enter if item.is_some() => {
+                        let back = Dialog::Comments {
+                            selected,
+                            all,
+                            scroll,
+                        };
+                        self.open_actions(&[item.unwrap()], Some(Box::new(back)));
+                        return Ok(Action::None);
+                    }
+                    KeyCode::Char('o') if item.is_some() => {
+                        let restore = Dialog::Comments {
+                            selected,
+                            all,
+                            scroll,
+                        };
+                        if let Err(error) = self.visit(&item.unwrap()) {
+                            self.dialog = Some(restore);
                             return Err(error);
                         }
-                        review.drafts = drafts;
-                        selected = selected.min(review.drafts.len().saturating_sub(1));
+                        return Ok(Action::None);
                     }
-                    KeyCode::Char('c') | KeyCode::Char('o') | KeyCode::Enter
-                        if !self.busy && selected < review.drafts.len() =>
-                    {
-                        let draft = review.drafts[selected].clone();
-                        let input = TextInput::new(draft.body.clone());
-                        self.dialog = Some(Dialog::Compose {
-                            draft,
-                            editing: Some(selected),
-                            input,
+                    KeyCode::Char('c') if item.is_some() => {
+                        return self.write_on(&item.unwrap());
+                    }
+                    KeyCode::Char('x') if item.is_some() => {
+                        self.dialog = Some(Dialog::Comments {
+                            selected,
+                            all,
+                            scroll,
                         });
+                        let inbox::Target::Thread(root) = item.unwrap().target else {
+                            bail!("A draft is sent with your review; d deletes it instead");
+                        };
+                        return self.toggle_resolved(root);
+                    }
+                    KeyCode::Char('d') if item.is_some() => {
+                        self.dialog = Some(Dialog::Comments {
+                            selected,
+                            all,
+                            scroll,
+                        });
+                        self.delete_item(&item.unwrap())?;
                         return Ok(Action::None);
                     }
                     _ => {}
                 }
-                Some(Dialog::Drafts { selected })
+                Some(Dialog::Comments {
+                    selected,
+                    all,
+                    scroll,
+                })
             }
             Dialog::Compose {
                 mut draft,
@@ -3540,6 +4215,22 @@ pub fn demo_activity() -> PrActivity {
     }
 }
 
+/// How [`notes::comments`] labels the reviewer's own notes.
+const OWN_NOTE_AUTHOR: &str = "user · local";
+
+pub fn demo_threads() -> ReviewThreads {
+    ReviewThreads {
+        viewer: "you".into(),
+        threads: HashMap::from([(
+            1,
+            ThreadState {
+                id: "demo-thread-1".into(),
+                resolved: false,
+            },
+        )]),
+    }
+}
+
 pub fn demo_data() -> ReviewData {
     ReviewData {
         source: prpr::model::ReviewSource::GitHub,
@@ -3680,12 +4371,314 @@ mod tests {
         app.key(key('t')).unwrap();
         assert!(app.review.as_ref().unwrap().show_comments);
         app.key(key('T')).unwrap();
-        assert!(matches!(app.dialog, Some(Dialog::Threads { .. })));
+        assert!(matches!(app.dialog, Some(Dialog::Comments { .. })));
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         app.key(key('t')).unwrap();
         app.loaded(demo_data()).unwrap();
         assert!(!app.review.as_ref().unwrap().show_comments);
+    }
+
+    #[test]
+    fn comment_cards_take_the_cursor_so_actions_target_the_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.review_threads = demo_threads();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let state = |app: &App| {
+            let review = app.review.as_ref().unwrap();
+            (review.anchor(), review.focused_card())
+        };
+        let line25 = || Some((Side::Right, 25));
+        let line26 = || Some((Side::Right, 26));
+
+        app.key(key('}')).unwrap();
+        assert_eq!(state(&app), (line25(), Some(0)), "}} lands on the comment");
+        app.key(key('k')).unwrap();
+        assert_eq!(state(&app), (line25(), None), "k goes up to its line");
+        app.key(key('j')).unwrap();
+        assert_eq!(state(&app), (line25(), Some(0)), "j steps into the comment");
+        app.key(key('j')).unwrap();
+        assert_eq!(state(&app), (line26(), None), "then to the next line");
+        app.key(key('k')).unwrap();
+        assert_eq!(
+            state(&app),
+            (line25(), Some(0)),
+            "k enters the comment above"
+        );
+
+        app.key(key('r')).unwrap();
+        assert!(matches!(app.dialog, Some(Dialog::Reply { comment: 1, .. })));
+        app.key(esc).unwrap();
+        app.key(key('x')).unwrap();
+        assert!(app.review_threads.threads[&1].resolved);
+        assert_eq!(state(&app).1, Some(0), "a resolved comment keeps the focus");
+        app.key(key('x')).unwrap();
+        assert!(!app.review_threads.threads[&1].resolved);
+
+        let mut anchor = app.review.as_ref().unwrap().comment_target(true).unwrap();
+        anchor.body = "Why min()?".into();
+        app.add_note(anchor, None, "user".into()).unwrap();
+        app.key(key('j')).unwrap();
+        assert_eq!(
+            state(&app),
+            (line25(), Some(1)),
+            "the note is the next stop"
+        );
+        app.key(key('g')).unwrap();
+        app.key(key('r')).unwrap();
+        assert!(
+            matches!(
+                &app.dialog,
+                Some(Dialog::Note {
+                    reply_to: Some(_),
+                    ..
+                })
+            ),
+            "gr answers the focused note, not the first thread on the line"
+        );
+        app.key(esc).unwrap();
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        let Some(Dialog::CommentActions { choices, .. }) = &app.dialog else {
+            panic!("Enter on a card opens its actions");
+        };
+        assert_eq!(choices[0].label, "Reply to your note");
+        app.key(esc).unwrap();
+
+        app.key(key('t')).unwrap();
+        assert_eq!(
+            state(&app).1,
+            None,
+            "hidden comments cannot hold the cursor"
+        );
+    }
+
+    #[test]
+    fn in_split_view_a_rows_cards_come_after_both_of_its_halves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        let review = app.review.as_mut().unwrap();
+        let (file, left, right) = (0..review.lines.len())
+            .find_map(|file| {
+                diff::split_pairs(&review.lines[file])
+                    .into_iter()
+                    .find_map(|pair| match pair {
+                        (Some(left), Some(right)) if left != right => Some((file, left, right)),
+                        _ => None,
+                    })
+            })
+            .expect("the demo has a changed row");
+        review.selected_file = file;
+        let old = review.lines[file][left].old_line.unwrap();
+        review.drafts.push(DraftComment {
+            path: review.data.files[file].filename.clone(),
+            line: old,
+            side: Side::Left,
+            start_line: None,
+            start_side: None,
+            body: "Why remove this?".into(),
+        });
+        review.split.set(true);
+        review.positions[file] = left;
+        let stops = |app: &mut App, key_char| {
+            app.key(key(key_char)).unwrap();
+            let review = app.review.as_ref().unwrap();
+            (review.position(), review.focused_card())
+        };
+
+        assert_eq!(stops(&mut app, 'j'), (right, None), "the right half first");
+        assert_eq!(stops(&mut app, 'j'), (left, Some(0)), "then the row's card");
+        assert_ne!(stops(&mut app, 'j').0, left, "then the next row");
+        assert_eq!(stops(&mut app, 'k'), (left, Some(0)));
+        assert_eq!(stops(&mut app, 'k'), (right, None));
+        assert_eq!(stops(&mut app, 'k'), (left, None));
+    }
+
+    #[test]
+    fn enter_on_a_comment_offers_what_can_be_done_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.review_threads = demo_threads();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let labels = |app: &App| match &app.dialog {
+            Some(Dialog::CommentActions { choices, .. }) => choices
+                .iter()
+                .map(|choice| choice.label.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+
+        app.key(enter).unwrap();
+        assert!(app.dialog.is_none(), "a line without comments has no menu");
+
+        app.key(key('}')).unwrap();
+        app.key(enter).unwrap();
+        assert_eq!(
+            labels(&app),
+            ["Reply to sam", "Resolve", "Show the full thread"]
+        );
+        app.key(key('x')).unwrap();
+        assert!(app.dialog.is_none());
+        assert!(app.review_threads.threads[&1].resolved);
+        app.key(enter).unwrap();
+        assert_eq!(labels(&app)[1], "Reopen");
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+        app.key(enter).unwrap();
+        assert!(!app.review_threads.threads[&1].resolved);
+
+        app.key(enter).unwrap();
+        app.key(enter).unwrap();
+        assert!(
+            matches!(app.dialog, Some(Dialog::Reply { comment: 1, .. })),
+            "the first choice replies"
+        );
+        app.key(esc).unwrap();
+
+        let mut anchor = app.review.as_ref().unwrap().comment_target(true).unwrap();
+        anchor.body = "Why min()?".into();
+        app.add_note(anchor, None, "user".into()).unwrap();
+        app.key(enter).unwrap();
+        assert_eq!(
+            labels(&app),
+            ["Reply to sam", "Resolve", "Show the full thread"],
+            "Enter acts on the focused comment, not every comment on the line"
+        );
+        app.key(esc).unwrap();
+        app.key(key('j')).unwrap();
+        app.key(enter).unwrap();
+        assert_eq!(
+            labels(&app),
+            [
+                "Reply to your note",
+                "Resolve",
+                "Show the full thread",
+                "Delete the note thread",
+            ]
+        );
+        app.key(esc).unwrap();
+
+        app.key(key('T')).unwrap();
+        app.key(enter).unwrap();
+        assert_eq!(labels(&app)[0], "Jump to the code");
+        app.key(esc).unwrap();
+        assert!(
+            matches!(app.dialog, Some(Dialog::Comments { .. })),
+            "Esc returns to the list"
+        );
+    }
+
+    #[test]
+    fn open_comments_form_one_queue_across_files_until_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        let mut data = demo_data();
+        data.comments.push(ReviewComment {
+            id: 3,
+            path: "tests/deadline.rs".into(),
+            body: "Name the budget constant".into(),
+            author: "sam".into(),
+            line: Some(3),
+            original_line: Some(3),
+            side: "RIGHT".into(),
+            start_line: None,
+            start_side: None,
+            in_reply_to_id: None,
+        });
+        app.loaded(data).unwrap();
+        app.review_threads = demo_threads();
+        app.review_threads.threads.insert(
+            3,
+            prpr::model::ThreadState {
+                id: "PRRT_3".into(),
+                resolved: false,
+            },
+        );
+        let at = |app: &App| {
+            let review = app.review.as_ref().unwrap();
+            (review.selected_file, review.anchor())
+        };
+        let client = (0, Some((Side::Right, 25)));
+        let test = (1, Some((Side::Right, 3)));
+
+        app.key(key('}')).unwrap();
+        assert_eq!(at(&app), client);
+        app.key(key('}')).unwrap();
+        assert_eq!(at(&app), test);
+        app.key(key('}')).unwrap();
+        assert_eq!(at(&app), client, "the queue wraps to its first comment");
+        app.key(key('{')).unwrap();
+        assert_eq!(at(&app), test);
+
+        app.key(key('g')).unwrap();
+        app.key(key('x')).unwrap();
+        assert!(app.review_threads.threads[&3].resolved);
+        app.key(key('}')).unwrap();
+        assert_eq!(at(&app), client, "a resolved thread leaves the queue");
+        app.key(key('}')).unwrap();
+        assert_eq!(at(&app), client);
+
+        app.review.as_mut().unwrap().show_comments = false;
+        app.key(key('j')).unwrap();
+        app.key(key('{')).unwrap();
+        assert!(
+            app.review.as_ref().unwrap().show_comments,
+            "visiting a comment shows it"
+        );
+
+        let anchor = app.review.as_ref().unwrap().comment_target(true).unwrap();
+        let mut anchor = anchor;
+        anchor.body = "Why min()?".into();
+        app.add_note(anchor, None, "user".into()).unwrap();
+        let items = app.comment_items();
+        let note = items
+            .iter()
+            .find(|item| item.author == "user · local")
+            .unwrap();
+        assert_eq!(note.status, inbox::Status::Waiting);
+        app.key(key('j')).unwrap();
+        app.key(key('g')).unwrap();
+        app.key(key('x')).unwrap();
+        assert!(app.review.as_ref().unwrap().notes[0].resolved);
+        let reloaded = notes::load(dir.path(), &app.review.as_ref().unwrap().data).unwrap();
+        assert!(reloaded[0].resolved, "local resolution is saved");
+
+        app.key(key('T')).unwrap();
+        let Some(Dialog::Comments { all, .. }) = &app.dialog else {
+            panic!("T lists comments");
+        };
+        assert!(!all);
+        assert_eq!(
+            app.listed_comments().len(),
+            1,
+            "only the open thread is listed"
+        );
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            app.listed_comments().len(),
+            3,
+            "Tab lists resolved ones too"
+        );
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
+        for _ in 0..2 {
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(app.dialog.is_none(), "Enter, then Jump to the code");
+        assert_eq!(at(&app), client);
+        for opener in ['N', 'D'] {
+            app.key(key(opener)).unwrap();
+            assert!(matches!(app.dialog, Some(Dialog::Comments { .. })));
+            app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+        }
     }
 
     #[test]

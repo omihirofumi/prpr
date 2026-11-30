@@ -18,7 +18,7 @@ prpr session comment list --repo .
 
 Outputs are JSON. If several sessions share a repository, select the intended ID with `--session ID`. If there is no session, ask the user to open the review. A custom `--workspace-root PATH` must also be passed to session commands.
 
-`comment list` separates local `notes`, `github_comments`, and `github_drafts`. Human local notes have author `user`. An anchor includes a path, LEFT/RIGHT side, ending line, and optional starting line. `outdated: true` means the note refers to another version of that file; inspect current evidence before responding to its substance and add any new note on current source.
+`comment list` separates local `notes`, `github_comments`, and `github_drafts`. Human local notes have author `user`. An anchor includes a path, LEFT/RIGHT side, ending line, and optional starting line. `outdated: true` means the note refers to another version of that file; inspect current evidence before responding to its substance and add any new note on current source. `resolved: true` on a thread's first note means the user closed that conversation; leave it unless they ask about it again.
 
 To answer a note, read its thread and inspect the relevant code. The currently displayed hunk and selection are available through `context`; `review --file PATH --include-patch` opts into the displayed patch for that file:
 

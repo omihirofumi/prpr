@@ -282,3 +282,18 @@ pub struct Mark {
     pub start_column: Option<u32>,
     pub end_column: Option<u32>,
 }
+
+/// GitHub's resolution state for a PR's review threads, keyed by the id of each thread's first comment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewThreads {
+    /// Login of the signed-in user, whose comments count as having the last word.
+    pub viewer: String,
+    pub threads: std::collections::HashMap<u64, ThreadState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadState {
+    /// GraphQL node id that the resolve mutations take.
+    pub id: String,
+    pub resolved: bool,
+}

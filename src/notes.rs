@@ -15,6 +15,9 @@ pub struct Note {
     pub file_revision: String,
     #[serde(default)]
     pub outdated: bool,
+    /// Set on the first note of a thread once the conversation needs nothing more.
+    #[serde(default)]
+    pub resolved: bool,
 }
 
 pub fn file_revision(data: &ReviewData, path: &str) -> Result<String> {
@@ -136,6 +139,7 @@ pub fn add(
         reply_to,
         file_revision,
         outdated: false,
+        resolved: false,
     });
     Ok(id)
 }
@@ -232,6 +236,18 @@ pub fn read_seeds(path: &Path) -> Result<Vec<Seed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_saved_before_resolution_existed_load_as_open_and_resolution_round_trips() {
+        let legacy = r#"[{"id": "note-1", "anchor": {"path": "a.rs", "line": 2, "side": "RIGHT", "body": "Why?"},
+            "author": "user", "reply_to": null, "file_revision": "r"}]"#;
+        let mut notes: Vec<Note> = serde_json::from_str(legacy).unwrap();
+        assert!(!notes[0].resolved);
+        notes[0].resolved = true;
+        let saved = serde_json::to_string(&notes).unwrap();
+        let loaded: Vec<Note> = serde_json::from_str(&saved).unwrap();
+        assert!(loaded[0].resolved);
+    }
 
     #[test]
     fn seeds_map_to_anchors_and_reject_ambiguous_lines() {

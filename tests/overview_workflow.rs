@@ -1288,7 +1288,7 @@ fn local_review_keys_save_notes_reply_and_keep_github_submission_unavailable() {
     assert!(review.drafts.is_empty());
     assert!(screen(&mut app).contains("Why?"));
     press(&mut app, 'N').unwrap();
-    assert!(screen(&mut app).contains("Local notes"));
+    assert!(screen(&mut app).contains("Comments · "));
     press(&mut app, 'c').unwrap();
     for character in "Because.".chars() {
         press(&mut app, character).unwrap();

@@ -165,13 +165,42 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                 't',
                 "notes threads drafts show hide",
             ),
-            Command::new("Read comment threads", "T", 'T', "replies notes full text"),
             Command::new(
-                "Manage local notes and replies",
-                "N",
-                'N',
-                "agent comments saved",
+                "Next open comment",
+                "}",
+                '}',
+                "thread note draft queue jump unresolved",
             ),
+            Command::new(
+                "Previous open comment",
+                "{",
+                '{',
+                "thread note draft queue jump unresolved",
+            ),
+            Command::new(
+                "List comments, notes, and drafts",
+                "T",
+                'T',
+                "threads replies full text resolved unresolved manage edit delete",
+            ),
+            Command::new(
+                "Act on the comment on this line",
+                "Enter",
+                'l',
+                "reply resolve delete edit menu thread note draft",
+            )
+            .action("focus_diff")
+            .disabled_if(
+                app.cursor_items().is_empty(),
+                "Move to a line with a comment",
+            ),
+            Command::new(
+                "Resolve or reopen the comment thread",
+                "gx",
+                'x',
+                "resolve conversation done close thread note",
+            )
+            .action("resolve_thread"),
             Command::new(
                 "Add local note",
                 if local { "c / C" } else { "C" },
@@ -219,12 +248,6 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                     "Select lines inside an original diff hunk",
                 )
                 .disabled_if(app.busy, busy),
-                Command::new(
-                    "Manage GitHub comment drafts",
-                    "D",
-                    'D',
-                    "saved edit delete",
-                ),
                 Command::new(
                     "Write GitHub review summary",
                     "s",

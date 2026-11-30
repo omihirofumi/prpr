@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use prpr::{
     analysis::Analysis,
     diff::{DiffLine, LineKind},
+    inbox,
     keybindings::{self, View},
     model::{ChangedFile, CheckState, ReviewStatus, Side},
     settings::{DiffLayout, Provider},
@@ -22,8 +23,8 @@ use ratatui::{
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::app::{
-    ActivityStatus, AiReviewStatus, AiStatus, App, Dialog, Focus, Follow, OverviewState, PageTab,
-    PickerKind, PreviewTab, ReviewState, TextInput,
+    ActionChoice, ActivityStatus, AiReviewStatus, AiStatus, App, Dialog, Focus, Follow,
+    OverviewState, PageTab, PickerKind, PreviewTab, ReviewState, TextInput,
 };
 
 const BACKGROUND: Color = Color::Rgb(24, 24, 23);
@@ -386,6 +387,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     .join(" ")
             )
         }
+    } else if app.binding_view() == View::Diff && app.focused_item().is_some() {
+        let key = |id| {
+            app.settings
+                .keybindings
+                .keys(id)
+                .first()
+                .map_or_else(String::new, ToString::to_string)
+        };
+        format!(
+            " Enter actions  r reply  x resolve  j/k leave the comment  {} next comment  {} all comments  {} help",
+            key("next_comment"),
+            key("threads"),
+            key("help")
+        )
     } else {
         let hints: &[(&str, &str)] = match app.binding_view() {
             View::Inbox => &[
@@ -412,10 +427,20 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 ("choose_agent", "agent"),
                 ("help", "help"),
             ],
+            View::Diff if !app.cursor_items().is_empty() => &[
+                ("command_palette", "commands"),
+                ("focus_diff", "comment actions"),
+                ("reply_thread", "reply"),
+                ("resolve_thread", "resolve"),
+                ("next_comment", "next comment"),
+                ("threads", "all comments"),
+                ("help", "help"),
+            ],
             View::Diff => &[
                 ("command_palette", "commands"),
                 ("previous_hunk", "prev change"),
                 ("next_hunk", "next change"),
+                ("next_comment", "next comment"),
                 ("toggle_sidebar", "files"),
                 ("ask", "ask"),
                 ("explain_diff", "explain"),
@@ -428,12 +453,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             " {}",
             hints
                 .iter()
-                .filter_map(|(id, label)| app
-                    .settings
-                    .keybindings
-                    .keys(id)
-                    .first()
-                    .map(|key| format!("{key} {label}")))
+                .filter_map(|(id, label)| {
+                    let keys = app.settings.keybindings.keys(id);
+                    // `l` also focuses the diff, but Enter is the key people try on a comment.
+                    let key = if *id == "focus_diff" {
+                        keys.iter().find(|key| *key == "Enter")
+                    } else {
+                        None
+                    };
+                    key.or(keys.first()).map(|key| format!("{key} {label}"))
+                })
                 .collect::<Vec<_>>()
                 .join("  ")
         )
@@ -1939,7 +1968,7 @@ fn sidebar_indent(depth: usize, width: u16) -> String {
     " ".repeat((depth * 2).min(usize::from(width) / 3))
 }
 
-fn sidebar_rows(review: &ReviewState, width: u16) -> Vec<SidebarRow> {
+fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
     let filenames = review
         .data
@@ -2001,9 +2030,32 @@ fn sidebar_rows(review: &ReviewState, width: u16) -> Vec<SidebarRow> {
         } else {
             String::new()
         };
+        let unresolved = items
+            .iter()
+            .filter(|item| {
+                item.file == Some(index)
+                    && matches!(
+                        item.status,
+                        inbox::Status::NeedsYou | inbox::Status::Waiting
+                    )
+            })
+            .collect::<Vec<_>>();
+        let (thread_marker, thread_color) = if unresolved.is_empty() {
+            (String::new(), MUTED)
+        } else if unresolved
+            .iter()
+            .any(|item| item.status == inbox::Status::NeedsYou)
+        {
+            (format!(" ●{}", unresolved.len()), ACCENT)
+        } else {
+            (format!(" ○{}", unresolved.len()), COMMENT_ACCENT)
+        };
         let prefix = format!(" {indentation}{status} ");
         let remaining = usize::from(width).saturating_sub(
-            Line::from(prefix.as_str()).width() + counts.len() + draft_marker.len(),
+            Line::from(prefix.as_str()).width()
+                + counts.len()
+                + draft_marker.len()
+                + Line::from(thread_marker.as_str()).width(),
         );
         let filename = truncate(parts.last().copied().unwrap_or(&file.filename), remaining);
         rows.push(SidebarRow {
@@ -2011,6 +2063,7 @@ fn sidebar_rows(review: &ReviewState, width: u16) -> Vec<SidebarRow> {
             line: Line::from(vec![
                 Span::styled(prefix, Style::default().fg(status_color)),
                 Span::styled(filename, Style::default().fg(TEXT)),
+                Span::styled(thread_marker, Style::default().fg(thread_color)),
                 Span::styled(draft_marker, Style::default().fg(ACCENT)),
                 Span::styled(counts, Style::default().fg(MUTED)),
             ]),
@@ -2061,7 +2114,7 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
             })),
             files_header,
         );
-        let rows = sidebar_rows(review, files_body.width);
+        let rows = sidebar_rows(review, &app.comment_items(), files_body.width);
         let selected = rows
             .iter()
             .position(|row| row.file == Some(review.selected_file))
@@ -2101,9 +2154,18 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
         });
     app.split_shown.set(split);
     review.split.set(split);
-    let rows = review_rows(review, content.width, split, app.wrap());
+    let rows = review_rows(
+        review,
+        &app.resolved_threads(),
+        content.width,
+        split,
+        app.wrap(),
+    );
     let height = usize::from(content.height);
-    let selected = selected_row(&rows, review.position());
+    let selected = rows
+        .iter()
+        .position(|row| row.focus)
+        .unwrap_or_else(|| selected_row(&rows, review.position()));
     let viewport = &review.viewport;
     let previous = viewport.tops.borrow().get(&review.selected_file).copied();
     let follow = viewport.follow.replace(Follow::Jump);
@@ -2233,6 +2295,8 @@ struct ViewRow {
     /// Right-hand line index when a split row shows two different unified lines.
     alt_source: Option<usize>,
     background: Color,
+    /// Part of the comment card that holds the cursor.
+    focus: bool,
 }
 
 impl ViewRow {
@@ -2242,11 +2306,18 @@ impl ViewRow {
             source: None,
             alt_source: None,
             background,
+            focus: false,
         }
     }
 }
 
-fn review_rows(review: &ReviewState, width: u16, split: bool, wrap: bool) -> Vec<ViewRow> {
+fn review_rows(
+    review: &ReviewState,
+    resolved: &HashSet<u64>,
+    width: u16,
+    split: bool,
+    wrap: bool,
+) -> Vec<ViewRow> {
     let mut rows = Vec::new();
     let Some(file) = review.current_file() else {
         return rows;
@@ -2310,13 +2381,15 @@ fn review_rows(review: &ReviewState, width: u16, split: bool, wrap: bool) -> Vec
         .to_string()
         .len()
         .max(3);
+    let focused_card = review.focused_card();
+    let on_line = |index: usize| index == review.position() && focused_card.is_none();
     let state = |index: usize, line: &DiffLine| RowState {
         selected: review
             .selected_range()
-            .map_or(index == review.position(), |(start, end)| {
+            .map_or(on_line(index), |(start, end)| {
                 (start..=end).contains(&index)
             }),
-        cursor: index == review.position(),
+        cursor: on_line(index),
         has_thread: anchored.contains_key(&index),
         has_draft: drafts.contains_key(&index),
         mark: mark_for(&review.marks, &file.filename, line),
@@ -2387,13 +2460,30 @@ fn review_rows(review: &ReviewState, width: u16, split: bool, wrap: bool) -> Vec
             indices.push(right);
         }
         for index in indices {
+            let mut card = 0;
+            let mut focus = |rows: &mut Vec<ViewRow>, start: usize| {
+                if index == review.position() && focused_card == Some(card) {
+                    for row in &mut rows[start..] {
+                        row.focus = true;
+                        row.background = SELECTED;
+                    }
+                }
+                card += 1;
+            };
             if let Some(comments) = anchored.get(&index) {
                 for thread in comments {
-                    append_thread(&mut rows, thread, width, None);
+                    let start = rows.len();
+                    if resolved.contains(&thread.root.id) {
+                        append_resolved(&mut rows, thread);
+                    } else {
+                        append_thread(&mut rows, thread, width, None);
+                    }
+                    focus(&mut rows, start);
                 }
             }
             if let Some(comments) = drafts.get(&index) {
                 for draft in comments {
+                    let start = rows.len();
                     append_card(
                         &mut rows,
                         &format!(
@@ -2406,6 +2496,7 @@ fn review_rows(review: &ReviewState, width: u16, split: bool, wrap: bool) -> Vec
                         true,
                         false,
                     );
+                    focus(&mut rows, start);
                 }
             }
         }
@@ -2421,7 +2512,11 @@ fn review_rows(review: &ReviewState, width: u16, split: bool, wrap: bool) -> Vec
             } else {
                 "outside displayed diff"
             };
-            append_thread(&mut rows, thread, width, Some(label));
+            if resolved.contains(&thread.root.id) {
+                append_resolved(&mut rows, thread);
+            } else {
+                append_thread(&mut rows, thread, width, Some(label));
+            }
         }
     }
     if review.show_comments && !unmatched_drafts.is_empty() {
@@ -2568,6 +2663,7 @@ fn code_row(
             source: None,
             alt_source: None,
             background,
+            focus: false,
             line: Line::from(vec![
                 Span::styled(
                     if state.cursor {
@@ -2655,6 +2751,7 @@ fn code_row(
         source: None,
         alt_source: None,
         background,
+        focus: false,
     }
 }
 
@@ -2709,6 +2806,7 @@ fn wrap_row(row: ViewRow, gutter_spans: usize, width: usize) -> Vec<ViewRow> {
                 source: (index == 0).then_some(row.source).flatten(),
                 alt_source: (index == 0).then_some(row.alt_source).flatten(),
                 background: row.background,
+                focus: row.focus,
             }
         })
         .collect()
@@ -2776,6 +2874,7 @@ fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16) -> ViewR
         source: sources[0].or(sources[1]),
         alt_source: sources[1].filter(|_| sources[0].is_some()),
         background: BACKGROUND,
+        focus: false,
     }
 }
 
@@ -2898,6 +2997,19 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
         rest = &rest[length..];
     }
     spans
+}
+
+fn append_resolved(rows: &mut Vec<ViewRow>, thread: &Thread<'_>) {
+    let replies = match thread.replies.len() {
+        0 => String::new(),
+        1 => " · 1 reply".into(),
+        count => format!(" · {count} replies"),
+    };
+    rows.push(ViewRow::text(
+        format!("  ✓ resolved · {}{replies}", thread.root.author),
+        COMMENT,
+        MUTED,
+    ));
 }
 
 fn append_thread(rows: &mut Vec<ViewRow>, thread: &Thread<'_>, width: u16, location: Option<&str>) {
@@ -3534,6 +3646,209 @@ fn draw_description(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
     markdown(frame, &body, inner, scroll)
 }
 
+fn status_style(status: inbox::Status) -> (&'static str, Style) {
+    match status {
+        inbox::Status::NeedsYou => ("●", Style::default().fg(ACCENT).bold()),
+        inbox::Status::Waiting => ("○", Style::default().fg(COMMENT_ACCENT)),
+        inbox::Status::Draft => ("✎", Style::default().fg(GREEN)),
+        inbox::Status::Resolved => ("✓", Style::default().fg(MUTED)),
+        inbox::Status::Outdated => ("~", Style::default().fg(MUTED)),
+    }
+}
+
+fn draw_comment_actions(frame: &mut Frame, choices: &[ActionChoice], selected: usize) {
+    let width = 64;
+    let mut lines = Vec::new();
+    let mut previous = None;
+    for (index, choice) in choices.iter().enumerate() {
+        if previous != Some(&choice.item.target) {
+            previous = Some(&choice.item.target);
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            let (marker, style) = status_style(choice.item.status);
+            let room = usize::from(width).saturating_sub(8 + choice.item.author.len());
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} "), style),
+                Span::styled(
+                    format!("{}: ", choice.item.author),
+                    Style::default().fg(MUTED),
+                ),
+                Span::styled(
+                    truncate(choice.item.body.lines().next().unwrap_or_default(), room),
+                    Style::default().fg(TEXT),
+                ),
+            ]));
+        }
+        let mut line = Line::from(vec![
+            Span::styled(format!("   {}  ", choice.key), Style::default().fg(ACCENT)),
+            Span::styled(choice.label.clone(), Style::default().fg(TEXT)),
+        ]);
+        if index == selected {
+            line = line.style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD));
+        }
+        lines.push(line);
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        " Enter or the letter chooses · j/k move · Esc cancels",
+        Style::default().fg(MUTED),
+    ));
+    let inner = popup(
+        frame,
+        " Comment actions ".into(),
+        width,
+        lines.len() as u16 + 2,
+    );
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scroll: u16) {
+    let items = app.comment_items();
+    let open = items.iter().filter(|item| item.status.is_open()).count();
+    let resolved = items
+        .iter()
+        .filter(|item| item.status == inbox::Status::Resolved)
+        .count();
+    let listed = app.listed_comments();
+    let title = format!(
+        " Comments · {open} open · {resolved} resolved · showing {} ",
+        if all { "all" } else { "unresolved" }
+    );
+    let inner = popup(frame, title, 120, frame.area().height.saturating_sub(4));
+    let [list_area, _, detail_area, hint_area] = Layout::vertical([
+        Constraint::Percentage(45),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(
+            " Enter actions · o jump · c reply / edit · x resolve / reopen · d delete · Tab all / unresolved · J/K scroll · Esc",
+        )
+        .style(Style::default().fg(MUTED)),
+        hint_area,
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(usize::from(inner.width))).style(Style::default().fg(BORDER)),
+        Rect::new(inner.x, list_area.y + list_area.height, inner.width, 1),
+    );
+    if listed.is_empty() {
+        frame.render_widget(
+            Paragraph::new(if all {
+                " No comments yet. Select lines and press c to write one."
+            } else {
+                " Nothing left to answer. Tab shows resolved threads too."
+            })
+            .style(Style::default().fg(MUTED)),
+            list_area,
+        );
+        return;
+    }
+    let selected = selected.min(listed.len() - 1);
+    let mut lines = Vec::new();
+    let mut selected_line = 0;
+    let mut path = None;
+    for (index, item) in listed.iter().enumerate() {
+        if path != Some(&item.path) {
+            path = Some(&item.path);
+            lines.push(Line::styled(
+                format!(" {}", item.path),
+                Style::default().fg(COMMENT_ACCENT).bold(),
+            ));
+        }
+        let (marker, style) = status_style(item.status);
+        let replies = match item.replies {
+            0 => String::new(),
+            1 => " · 1 reply".into(),
+            count => format!(" · {count} replies"),
+        };
+        let head = format!(
+            "   {marker} {:>7}  {:<9}  ",
+            item.line_label,
+            item.status.label()
+        );
+        let tail = format!("{}: ", item.author);
+        let room = usize::from(list_area.width).saturating_sub(
+            Line::from(head.as_str()).width() + Line::from(tail.as_str()).width() + replies.len(),
+        );
+        let preview = truncate(item.body.lines().next().unwrap_or_default(), room);
+        let mut line = Line::from(vec![
+            Span::styled(head, style),
+            Span::styled(tail, Style::default().fg(MUTED)),
+            Span::styled(preview, Style::default().fg(TEXT)),
+            Span::styled(replies, Style::default().fg(MUTED)),
+        ]);
+        if index == selected {
+            selected_line = lines.len();
+            line = line.style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD));
+        }
+        lines.push(line);
+    }
+    let height = usize::from(list_area.height);
+    let top = (selected_line + 1).saturating_sub(height);
+    frame.render_widget(
+        Paragraph::new(lines).scroll((top.min(u16::MAX as usize) as u16, 0)),
+        list_area,
+    );
+    let detail_area = Rect {
+        x: detail_area.x + 1,
+        width: detail_area.width.saturating_sub(2),
+        ..detail_area
+    };
+    frame.render_widget(
+        Paragraph::new(comment_detail(app, &listed[selected], detail_area.width))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        detail_area,
+    );
+}
+
+fn comment_detail(app: &App, item: &inbox::Item, width: u16) -> Text<'static> {
+    let review = app.review.as_ref().unwrap();
+    let mut lines = Vec::new();
+    let mut entry = |author: &str, kind: &str, body: &str| {
+        lines.push(Line::from(vec![
+            Span::styled(author.to_owned(), Style::default().fg(ACCENT).bold()),
+            Span::styled(format!(" · {kind}"), Style::default().fg(MUTED)),
+        ]));
+        lines.extend(markdown_text(body, width).lines);
+        lines.push(Line::default());
+    };
+    match item.target {
+        inbox::Target::Thread(root) => {
+            let comments = review.comments();
+            if let Some(thread) = threads(&comments)
+                .into_iter()
+                .find(|thread| thread.root.id == root)
+            {
+                entry(
+                    &thread.root.author,
+                    &format!("{}:{}", item.path, item.line_label),
+                    &thread.root.body,
+                );
+                for reply in thread.replies {
+                    entry(&reply.author, "reply", &reply.body);
+                }
+            }
+        }
+        inbox::Target::Draft(index) => {
+            if let Some(draft) = review.drafts.get(index) {
+                entry(
+                    "you",
+                    &format!(
+                        "draft on {}:{}, sent with your review",
+                        item.path, item.line_label
+                    ),
+                    &draft.body,
+                );
+            }
+        }
+    }
+    Text::from(lines)
+}
+
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
     match dialog {
         Dialog::Palette { input, selected } => {
@@ -3812,102 +4127,14 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
         Dialog::AiReview { scroll } => {
             draw_ai_review(frame, app, *scroll);
         }
-        Dialog::Threads { scroll } => {
-            let review = app.review.as_ref().unwrap();
-            let inner = popup(
-                frame,
-                " Existing review comments / j,k scroll / Esc closes ".into(),
-                110,
-                frame.area().height.saturating_sub(4),
-            );
-            let mut lines = Vec::new();
-            for thread in threads(&review.comments()) {
-                let location = thread.anchor().map_or_else(
-                    || {
-                        format!(
-                            "outdated; originally {}:{}",
-                            thread.root.side,
-                            thread
-                                .root
-                                .original_line
-                                .map_or_else(|| "?".into(), |number| number.to_string())
-                        )
-                    },
-                    |(side, _)| format!("{}:{}", side_label(&side), thread.root.line_label()),
-                );
-                lines.push(Line::from(Span::styled(
-                    format!("{}  {location}", thread.root.path),
-                    Style::default().fg(ACCENT),
-                )));
-                lines.push(Line::from(Span::styled(
-                    format!("by {}", thread.root.author),
-                    Style::default().fg(MUTED),
-                )));
-                lines.extend(
-                    thread
-                        .root
-                        .body
-                        .lines()
-                        .map(|line| Line::from(line.to_owned())),
-                );
-                for reply in thread.replies {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        format!("  ↳ {}", reply.author),
-                        Style::default().fg(COMMENT_ACCENT),
-                    )));
-                    lines.extend(reply.body.lines().map(|line| Line::from(line.to_owned())));
-                }
-                lines.push(Line::from(""));
-            }
-            if lines.is_empty() {
-                lines.push(Line::from("No inline review comments yet."));
-            }
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((*scroll, 0)),
-                inner,
-            );
-        }
-        Dialog::Drafts { selected } => {
-            let review = app.review.as_ref().unwrap();
-            let inner = popup(
-                frame,
-                " Saved drafts / c edit / d delete / Esc closes ".into(),
-                100,
-                frame.area().height.saturating_sub(4),
-            );
-            let items: Vec<ListItem> = review
-                .drafts
-                .iter()
-                .map(|d| {
-                    ListItem::new(vec![
-                        Line::from(Span::styled(
-                            format!("{}:{} ({:?})", d.path, d.line_label(), d.side),
-                            Style::default().fg(ACCENT),
-                        )),
-                        Line::from(d.body.replace('\n', " / ")),
-                        Line::from(""),
-                    ])
-                })
-                .collect();
-            if items.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("No local drafts. Select a diff line and press c."),
-                    inner,
-                );
-            } else {
-                let mut state = ListState::default().with_selected(Some(*selected));
-                frame.render_stateful_widget(
-                    List::new(items)
-                        .highlight_style(Style::default().bg(PANEL))
-                        .highlight_symbol("> "),
-                    inner,
-                    &mut state,
-                );
-            }
-        }
+        Dialog::Comments {
+            selected,
+            all,
+            scroll,
+        } => draw_comments(frame, app, *selected, *all, *scroll),
+        Dialog::CommentActions {
+            choices, selected, ..
+        } => draw_comment_actions(frame, choices, *selected),
         Dialog::Note {
             anchor,
             reply_to,
@@ -3926,62 +4153,6 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 input,
             },
         ),
-        Dialog::Notes { selected } => {
-            let inner = popup(
-                frame,
-                " Local notes / c reply / o jump / d delete thread / Esc closes ".into(),
-                110,
-                frame.area().height.saturating_sub(4),
-            );
-            let mut lines = Vec::new();
-            if let Some(review) = &app.review {
-                for (index, note) in review.notes.iter().enumerate() {
-                    lines.push(Line::styled(
-                        format!(
-                            "{} {} · {}:{} {:?} · {}{}",
-                            if index == *selected { ">" } else { " " },
-                            note.id,
-                            note.anchor.path,
-                            note.anchor.line_label(),
-                            note.anchor.side,
-                            note.author,
-                            if note.outdated { " · outdated" } else { "" }
-                        ),
-                        Style::default()
-                            .fg(if index == *selected { ACCENT } else { TEXT })
-                            .bold(),
-                    ));
-                    if let Some(parent) = &note.reply_to {
-                        lines.push(Line::from(format!("  reply to {parent}")));
-                    }
-                    lines.extend(markdown_text(&note.anchor.body, inner.width).lines);
-                    lines.push(Line::default());
-                }
-                if review.notes.is_empty() {
-                    lines.push(Line::from(
-                        "Select lines and press c (local diff) or C (PR) to leave a local note.",
-                    ));
-                }
-            }
-            let text = Text::from(lines);
-            let selected_line = app.review.as_ref().map_or(0, |review| {
-                review
-                    .notes
-                    .iter()
-                    .take(*selected)
-                    .map(|note| {
-                        2 + markdown_text(&note.anchor.body, inner.width).lines.len()
-                            + usize::from(note.reply_to.is_some())
-                    })
-                    .sum::<usize>()
-            });
-            frame.render_widget(
-                Paragraph::new(text)
-                    .wrap(Wrap { trim: false })
-                    .scroll((selected_line.min(u16::MAX as usize) as u16, 0)),
-                inner,
-            );
-        }
         Dialog::Compose {
             draft,
             editing,
@@ -4412,7 +4583,13 @@ mod tests {
         let review = app.review.as_mut().unwrap();
         review.show_comments = false;
         review.positions[0] = 3;
-        let rows = review_rows(app.review.as_ref().unwrap(), 80, true, false);
+        let rows = review_rows(
+            app.review.as_ref().unwrap(),
+            &HashSet::new(),
+            80,
+            true,
+            false,
+        );
         let paired = rows
             .iter()
             .find(|row| row_text(row).contains("before"))
@@ -4517,8 +4694,8 @@ mod tests {
         });
         let review = app.review.as_ref().unwrap();
 
-        let cut = review_rows(review, 60, false, false);
-        let rows = review_rows(review, 60, false, true);
+        let cut = review_rows(review, &HashSet::new(), 60, false, false);
+        let rows = review_rows(review, &HashSet::new(), 60, false, true);
         assert_eq!(rows.len(), cut.len() + 2, "the long line takes three rows");
         let first = rows.iter().position(|row| row.source == Some(2)).unwrap();
         let wrapped = &rows[first..first + 3];
@@ -4543,7 +4720,7 @@ mod tests {
             "the highlight continues onto wrapped rows"
         );
 
-        let split = review_rows(review, 80, true, true);
+        let split = review_rows(review, &HashSet::new(), 80, true, true);
         let first = split.iter().position(|row| row.source == Some(2)).unwrap();
         assert_eq!(split[first].alt_source, Some(3));
         assert!(row_text(&split[first]).contains("short"));
@@ -4674,10 +4851,10 @@ mod tests {
             let buffer = terminal.backend().buffer();
             (0..buffer.area.height)
                 .find(|&y| {
-                    (0..buffer.area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                        .contains('›')
+                    (0..buffer.area.width).any(|x| {
+                        let cell = &buffer[(x, y)];
+                        cell.symbol() == "›" || (cell.symbol() == "╭" && cell.bg == SELECTED)
+                    })
                 })
                 .unwrap()
         };
@@ -4699,6 +4876,71 @@ mod tests {
             "k never moves the cursor back down the screen: {rows:?}"
         );
         assert!(lowest > highest);
+    }
+
+    #[test]
+    fn a_focused_card_takes_the_highlight_from_its_line() {
+        let mut app = App::new(std::env::temp_dir(), true);
+        app.loaded(demo_data()).unwrap();
+        app.execute_binding("next_comment").unwrap();
+        let review = app.review.as_ref().unwrap();
+        let rows = review_rows(review, &HashSet::new(), 80, false, false);
+        let line = rows
+            .iter()
+            .find(|row| row.source == Some(review.position()))
+            .unwrap();
+        assert!(!row_text(line).starts_with('›'), "{}", row_text(line));
+        let focused = rows.iter().filter(|row| row.focus).collect::<Vec<_>>();
+        assert!(row_text(focused[0]).contains("sam · 1 reply"));
+        assert!(focused.iter().all(|row| row.background == SELECTED));
+        assert!(
+            focused
+                .iter()
+                .any(|row| row_text(row).contains("alex · reply")),
+            "the replies belong to the focused card"
+        );
+    }
+
+    #[test]
+    fn resolved_threads_collapse_to_one_row_in_the_diff() {
+        let mut app = App::new(std::env::temp_dir(), true);
+        app.loaded(demo_data()).unwrap();
+        let review = app.review.as_ref().unwrap();
+        let text = |rows: &[ViewRow]| rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
+        let open = text(&review_rows(review, &HashSet::new(), 80, false, false));
+        assert!(open.contains("account for time spent"), "{open}");
+        let collapsed = text(&review_rows(review, &HashSet::from([1]), 80, false, false));
+        assert!(!collapsed.contains("account for time spent"), "{collapsed}");
+        assert!(
+            collapsed.contains("✓ resolved · sam · 1 reply"),
+            "{collapsed}"
+        );
+    }
+
+    #[test]
+    fn sidebar_counts_unresolved_threads_and_marks_files_that_need_a_reply() {
+        let mut app = App::new(std::env::temp_dir(), true);
+        app.loaded(demo_data()).unwrap();
+        app.review_threads = crate::app::demo_threads();
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        let client_row = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..16)
+                .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .find(|row| row.contains("client.rs"))
+                .unwrap()
+        };
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(
+            client_row(&terminal).contains("●1"),
+            "{}",
+            client_row(&terminal)
+        );
+
+        app.review_threads.threads.get_mut(&1).unwrap().resolved = true;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let row = client_row(&terminal);
+        assert!(!row.contains('●') && !row.contains('○'), "{row}");
     }
 
     #[test]
@@ -4763,7 +5005,10 @@ mod tests {
             down_ys.push(y);
             down_tops.push(app.review.as_ref().unwrap().sidebar_top.get());
         }
-        assert_eq!(down_ys, [7, 8, 9, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11]);
+        assert_eq!(
+            down_ys,
+            [7, 8, 9, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11]
+        );
         assert_eq!(down_tops, [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
         let mut up_ys = Vec::new();
@@ -4902,7 +5147,7 @@ mod tests {
             .unwrap();
         review.positions[0] = selected;
         for width in [32, 57, 89] {
-            let rows = review_rows(review, width, false, false);
+            let rows = review_rows(review, &HashSet::new(), width, false, false);
             assert_eq!(
                 rows.iter().filter(|row| row.source.is_some()).count(),
                 review.current_lines().len()
@@ -4937,7 +5182,7 @@ mod tests {
         }
         let expected = review.anchor();
         review.show_comments = false;
-        let rows = review_rows(review, 57, false, false);
+        let rows = review_rows(review, &HashSet::new(), 57, false, false);
         assert!(!rows.iter().any(|row| row_text(row).contains("sam")));
         assert!(!rows.iter().any(|row| row_text(row).contains("draft ·")));
         assert_eq!(review.anchor(), expected);
@@ -4965,7 +5210,7 @@ mod tests {
             start_side: None,
             in_reply_to_id: None,
         }];
-        let rows = review_rows(review, 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false);
         let last_source = rows.iter().rposition(|row| row.source.is_some()).unwrap();
         let outdated = rows
             .iter()
@@ -4975,7 +5220,7 @@ mod tests {
         assert!(rows[outdated].source.is_none());
         review.data.files[0].patch = None;
         review.lines[0].clear();
-        let rows = review_rows(review, 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false);
         assert!(
             rows.iter()
                 .any(|row| row_text(row).contains("Historical discussion"))
@@ -5073,7 +5318,7 @@ mod tests {
             anchor: 2,
             extending: true,
         });
-        let rows = review_rows(review, 89, false, false);
+        let rows = review_rows(review, &HashSet::new(), 89, false, false);
         for (index, line) in review.current_lines().iter().enumerate() {
             let row = rows.iter().find(|row| row.source == Some(index)).unwrap();
             if (2..=5).contains(&index) {
@@ -5156,7 +5401,7 @@ mod tests {
             author: "sam".into(),
             in_reply_to_id: None,
         }];
-        let rows = review_rows(review, 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false);
         assert_eq!(
             rows.iter()
                 .filter(|row| row_text(row).contains("LEFT:19–20"))
@@ -5172,13 +5417,16 @@ mod tests {
                 editing: Some(0),
                 input: TextInput::default(),
             },
-            Dialog::Drafts { selected: 0 },
+            Dialog::Comments {
+                selected: 0,
+                all: true,
+                scroll: 0,
+            },
             Dialog::Confirm {
                 event: prpr::model::ReviewEvent::Comment,
                 body: "Summary".into(),
                 scroll: 0,
             },
-            Dialog::Threads { scroll: 0 },
         ] {
             app.dialog = Some(dialog);
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();

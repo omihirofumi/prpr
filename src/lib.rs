@@ -4,6 +4,7 @@ pub mod cache;
 pub mod context;
 pub mod diff;
 pub mod github;
+pub mod inbox;
 pub mod keybindings;
 pub mod local;
 pub mod model;

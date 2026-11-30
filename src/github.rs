@@ -19,6 +19,7 @@ use crate::{
     model::{
         ChangedFile, Check, CheckState, ConversationEntry, DraftComment, PrActivity, PrId,
         PrOverview, PrSummary, PullRequest, ReviewComment, ReviewData, ReviewEvent, ReviewStatus,
+        ReviewThreads, ThreadState,
     },
 };
 
@@ -769,6 +770,114 @@ pub fn post_review_reply(id: &PrId, comment: u64, body: &str) -> Result<ReviewCo
     Ok(review_comment(reply))
 }
 
+const THREADS_QUERY: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}";
+
+/// Reads which review threads are resolved; the REST comments API does not report it.
+///
+/// See <https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread>.
+pub fn load_threads(id: &PrId) -> Result<ReviewThreads> {
+    validate_id(id)?;
+    let (owner, name) = id.repo.split_once('/').context("Invalid repository")?;
+    let bytes = gh(
+        &[
+            "api",
+            "graphql",
+            "--paginate",
+            "--slurp",
+            "-f",
+            &format!("query={THREADS_QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={}", id.number),
+        ],
+        None,
+    )?;
+    review_threads(&bytes)
+}
+
+fn review_threads(bytes: &[u8]) -> Result<ReviewThreads> {
+    let pages: Vec<Value> =
+        serde_json::from_slice(bytes).context("Invalid review thread response from GitHub")?;
+    let mut threads = ReviewThreads::default();
+    for page in pages {
+        if let Some(login) = page.pointer("/data/viewer/login").and_then(Value::as_str) {
+            threads.viewer = login.to_owned();
+        }
+        let nodes = page
+            .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+            .and_then(Value::as_array)
+            .context("GitHub returned no review threads for this PR")?;
+        for node in nodes {
+            let (Some(thread), Some(resolved), Some(first)) = (
+                node.get("id").and_then(Value::as_str),
+                node.get("isResolved").and_then(Value::as_bool),
+                node.pointer("/comments/nodes/0/databaseId")
+                    .and_then(Value::as_u64),
+            ) else {
+                continue;
+            };
+            threads.threads.insert(
+                first,
+                ThreadState {
+                    id: thread.to_owned(),
+                    resolved,
+                },
+            );
+        }
+    }
+    Ok(threads)
+}
+
+/// Resolves or reopens a review thread and returns the state GitHub reports afterwards.
+///
+/// See <https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread>.
+pub fn set_thread_resolved(thread: &str, resolved: bool) -> Result<bool> {
+    ensure!(
+        !thread.is_empty()
+            && thread
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "_-=".contains(character)),
+        "Invalid review thread id"
+    );
+    let mutation = if resolved {
+        "resolveReviewThread"
+    } else {
+        "unresolveReviewThread"
+    };
+    let bytes = gh(
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!(
+                "query=mutation($id: ID!) {{ {mutation}(input: {{threadId: $id}}) {{ thread {{ isResolved }} }} }}"
+            ),
+            "-f",
+            &format!("id={thread}"),
+        ],
+        None,
+    )?;
+    let response: Value = serde_json::from_slice(&bytes).context("Invalid response from GitHub")?;
+    response
+        .pointer(&format!("/data/{mutation}/thread/isResolved"))
+        .and_then(Value::as_bool)
+        .context("GitHub did not confirm the thread state")
+}
+
 fn fetch_pr(id: &PrId) -> Result<ApiPr> {
     validate_id(id)?;
     let path = format!("repos/{}/pulls/{}", id.repo, id.number);
@@ -1246,6 +1355,34 @@ mod tests {
             })
         );
         assert_eq!(payload["commit_id"], "a".repeat(40));
+    }
+
+    #[test]
+    fn review_threads_map_first_comments_to_resolution_across_pages() {
+        let pages = br#"[
+            {"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"reviewThreads": {
+                "nodes": [
+                    {"id": "PRRT_a", "isResolved": true, "comments": {"nodes": [{"databaseId": 11}]}},
+                    {"id": "PRRT_b", "isResolved": false, "comments": {"nodes": []}}
+                ],
+                "pageInfo": {"hasNextPage": true, "endCursor": "x"}}}}}},
+            {"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"reviewThreads": {
+                "nodes": [{"id": "PRRT_c", "isResolved": false, "comments": {"nodes": [{"databaseId": 12}]}}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}}}}}}
+        ]"#;
+        let threads = review_threads(pages).unwrap();
+        assert_eq!(threads.viewer, "me");
+        assert_eq!(threads.threads.len(), 2);
+        assert_eq!(
+            threads.threads[&11],
+            ThreadState {
+                id: "PRRT_a".into(),
+                resolved: true
+            }
+        );
+        assert!(!threads.threads[&12].resolved);
+        assert!(review_threads(br#"[{"errors": [{"message": "no"}]}]"#).is_err());
+        assert!(set_thread_resolved("bad id; rm", true).is_err());
     }
 
     #[test]
