@@ -11,7 +11,7 @@ use prpr::{
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{
         Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Padding, Paragraph,
@@ -2084,7 +2084,7 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
                     .map(|row| ListItem::new(row.line))
                     .collect::<Vec<_>>(),
             )
-            .highlight_style(Style::default().bg(PANEL))
+            .highlight_style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD))
             .highlight_symbol(""),
             files_body,
             &mut state,
@@ -4738,7 +4738,10 @@ mod tests {
         let sidebar_state = |terminal: &Terminal<TestBackend>| -> (u16, String) {
             let buffer = terminal.backend().buffer();
             let highlighted_y = (5..12)
-                .find(|&y| buffer[(0, y)].bg == PANEL)
+                .find(|&y| {
+                    buffer[(0, y)].bg == SELECTED
+                        && buffer[(0, y)].modifier.contains(Modifier::BOLD)
+                })
                 .expect("selected sidebar item must be highlighted");
             let top_row = (0..22).map(|x| buffer[(x, 5)].symbol()).collect::<String>();
             (highlighted_y, top_row)
