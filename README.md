@@ -488,7 +488,7 @@ If prpr was started outside a checkout of the PR's repository, `w` prepares an i
 
 ## Local workspaces and drafts
 
-The application creates its own Jujutsu repositories and one review workspace per pull request in the platform's local application-data directory. These workspaces back `S`, `[editor] open_in = "workspace"`, and `w` outside a checkout of the PR's repository; they never change the repository you launched prpr from.
+The application creates its own Jujutsu repositories and one review workspace per pull request in the platform's local application-data directory. These workspaces back `S`, `[editor] open_in = "workspace"`, and `w` outside a checkout of the PR's repository; unless you opt in below, they never change the repository you launched prpr from.
 
 To keep the checkouts somewhere easier to reach, set their directory in the configuration file. Each one is created there as `<repo>-pr-<number>`; the Jujutsu repositories behind them, drafts, and notes stay in the application-data directory.
 
@@ -500,11 +500,25 @@ root = ".."   # next to the repository prpr was started in
 - A relative path starts at the repository prpr was launched from, so `..` puts `global-expert-pr-2066` beside your `global-expert` checkout. Started anywhere else, prpr has no repository to start from and uses the default location.
 - An absolute path, or one starting with `~/`, collects every repository's checkouts in one place, for example `~/reviews/global-expert-pr-2066`.
 
-`--workspace-root /path/to/review-data` moves all of prpr's data instead, checkouts included, and takes precedence over `[workspace] root`.
+To have the checkouts join your own repository instead of prpr's, so that `jj workspace list` shows them and their commits sit beside yours, add:
+
+```toml
+[workspace]
+root = ".."
+repository = "current"   # default: "isolated"
+```
+
+- It applies when prpr is started inside a Jujutsu checkout of the PR's repository. Anywhere else, including a Git-only checkout, prpr uses its own repository as before.
+- The workspace is named `pr-<number>`, and the PR head arrives as the bookmark `pr-<number>@prpr`. No local branch is created, and your remotes and your own working copy are left alone.
+- If your repository already has a workspace named `pr-<number>`, prpr refuses to replace it.
+- After a force push, the replaced commits are abandoned once the workspace has moved off them, unless a bookmark, a tag, or other work still needs them.
+- A workspace that already exists stays in the repository it was created in. Delete its directory to have it created again in the other one.
+
+`--workspace-root /path/to/review-data` moves all of prpr's data instead, checkouts included, and takes precedence over `[workspace] root` and `repository`.
 
 A workspace is reused for as long as its pull request is reviewed. When the PR gets new commits, including a force push, an untouched workspace moves to the new head in place, so build output and other ignored files survive. A workspace whose directory was deleted is created again. Two repositories with the same name under different owners share a workspace name, so prpr refuses the second one for the same PR number until the first directory is removed. Workspaces made by earlier versions, named `pr-<number>-<sha>`, are left where they are and no longer used.
 
-Press `S` on Overview, AI Guide, or Diff to open a shell in the workspace for the PR head, so you can run tests or inspect additional files. The first press prepares the workspace; prpr then steps aside while the shell runs, and `exit` returns to the review where you left it. The shell is your `$SHELL`, or `/bin/sh` when that is unset. `S` uses the isolated workspace even inside a checkout of the PR's repository.
+Press `S` on Overview, AI Guide, or Diff to open a shell in the workspace for the PR head, so you can run tests or inspect additional files. The first press prepares the workspace; prpr then steps aside while the shell runs, and `exit` returns to the review where you left it. The shell is your `$SHELL`, or `/bin/sh` when that is unset. `S` uses the review workspace even inside a checkout of the PR's repository, so your own working copy stays as it is.
 
 When the pull request gets new commits while you are in that shell, run `prpr sync` there. It fetches the PR's latest commit, fork PRs included, and moves the workspace onto it; back in the review after `exit`, prpr reloads the diff for that commit. A workspace with local edits or commits of its own is left alone unless you ask with `prpr sync --rebase`, which carries them over to the latest commit and tells you when that leaves conflicts.
 
@@ -518,7 +532,7 @@ The workspace path appears after checkout. If that workspace has local edits or 
 
 Drafts are written atomically and scoped to the repository, PR number, head SHA, and diff-base SHA. They survive restarts. Refreshing to a different revision leaves previous drafts on disk and starts a separate set; it does not move comments to potentially unrelated lines.
 
-GitHub access uses your existing `gh` authentication. Checkout fetches `refs/pull/<number>/head` from the base repository, so fork PRs use the same workflow. Raw Git is used only to fetch arbitrary PR refs into the isolated Jujutsu store; workspace management and revision inspection use `jj`.
+GitHub access uses your existing `gh` authentication. Checkout fetches `refs/pull/<number>/head` from the base repository, so fork PRs use the same workflow. Raw Git is used only to fetch arbitrary PR refs into the repository behind the workspace; workspace management and revision inspection use `jj`.
 
 ## Choosing the editor
 

@@ -1865,20 +1865,26 @@ fn dispatch(
                 "Preparing a Jujutsu workspace at the reviewed revision...",
                 false,
             );
+            let checkout = app
+                .checkout
+                .as_ref()
+                .filter(|(_, repo)| *repo == pr.id.repo)
+                .map(|(root, _)| root.as_path());
             let configured = match &app.settings.workspace.root {
                 None => None,
                 Some(_) => app.settings.workspace.checkouts(
                     directories::BaseDirs::new()
                         .context("Cannot find the home directory")?
                         .home_dir(),
-                    app.checkout
-                        .as_ref()
-                        .filter(|(_, repo)| *repo == pr.id.repo)
-                        .map(|(root, _)| root.as_path()),
+                    checkout,
                 ),
             };
-            let locations =
-                workspace_locations(&app.root, args.workspace_root.is_some(), configured);
+            let locations = workspace_locations(
+                &app.root,
+                args.workspace_root.is_some(),
+                configured,
+                app.settings.workspace.shared_repository(checkout),
+            );
             thread::spawn(move || {
                 let result = if matches!(then, app::AfterPrepare::Shell) {
                     workspace::ensure_exists(&pr, &locations)
@@ -2050,15 +2056,17 @@ fn run_in_foreground(
     status
 }
 
-/// `--workspace-root` moves every kind of review data, so it also overrides the configured checkout directory.
+/// `--workspace-root` moves every kind of review data, so it also overrides the configured checkout directory and repository.
 fn workspace_locations(
     data_root: &Path,
     data_root_overridden: bool,
     configured: Option<PathBuf>,
+    repository: Option<PathBuf>,
 ) -> workspace::Locations {
     workspace::Locations {
         root: data_root.join("workspaces"),
         checkouts: configured.filter(|_| !data_root_overridden),
+        repository: repository.filter(|_| !data_root_overridden),
     }
 }
 
@@ -2417,28 +2425,32 @@ mod tests {
     }
 
     #[test]
-    fn configured_checkout_directory_applies_unless_the_data_directory_is_overridden() {
+    fn configured_locations_apply_unless_the_data_directory_is_overridden() {
         let data = Path::new("/data");
         let configured = Some(PathBuf::from("/home/reviewer/reviews"));
+        let repository = Some(PathBuf::from("/work/service"));
         assert_eq!(
-            workspace_locations(data, false, configured.clone()),
+            workspace_locations(data, false, configured.clone(), repository.clone()),
             workspace::Locations {
                 root: "/data/workspaces".into(),
                 checkouts: configured.clone(),
+                repository: repository.clone(),
             }
         );
         assert_eq!(
-            workspace_locations(data, true, configured),
+            workspace_locations(data, true, configured, repository),
             workspace::Locations {
                 root: "/data/workspaces".into(),
                 checkouts: None,
+                repository: None,
             }
         );
         assert_eq!(
-            workspace_locations(data, false, None),
+            workspace_locations(data, false, None, None),
             workspace::Locations {
                 root: "/data/workspaces".into(),
                 checkouts: None,
+                repository: None,
             }
         );
     }

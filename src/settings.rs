@@ -213,12 +213,31 @@ pub struct DiffConfig {
     pub wrap: bool,
 }
 
+/// Which Jujutsu repository a new review workspace joins.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceRepository {
+    /// One prpr keeps for reviews, so the user's repository is never changed.
+    #[default]
+    Isolated,
+    /// The repository prpr was launched from, when it is a Jujutsu checkout of the PR's repository.
+    Current,
+}
+
+impl WorkspaceRepository {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
     /// Directory for review checkouts, named `<repo>-pr-<number>`; a leading `~` is the home directory, and a relative path starts at the repository prpr was launched from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "WorkspaceRepository::is_default")]
+    pub repository: WorkspaceRepository,
 }
 
 impl WorkspaceConfig {
@@ -249,8 +268,17 @@ impl WorkspaceConfig {
         }
     }
 
+    /// The launch repository when new review workspaces should join it; anything but a Jujutsu repository cannot hold them.
+    pub fn shared_repository(&self, repository: Option<&Path>) -> Option<PathBuf> {
+        repository
+            .filter(|repository| {
+                self.repository == WorkspaceRepository::Current && repository.join(".jj").is_dir()
+            })
+            .map(Path::to_path_buf)
+    }
+
     fn is_unset(&self) -> bool {
-        self.root.is_none()
+        self.root.is_none() && self.repository.is_default()
     }
 }
 
@@ -386,6 +414,37 @@ mod tests {
 
         let mut settings = Settings::default();
         settings.workspace.root = Some("~/reviews".into());
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn workspaces_join_the_launch_repository_only_when_asked_and_it_is_jujutsu() {
+        let directory = tempfile::tempdir().unwrap();
+        let jujutsu = directory.path().join("jujutsu");
+        let git = directory.path().join("git");
+        fs::create_dir_all(jujutsu.join(".jj")).unwrap();
+        fs::create_dir_all(git.join(".git")).unwrap();
+        let config = |text: &str| toml::from_str::<Settings>(text).unwrap().workspace;
+
+        let current = config("[workspace]\nrepository = \"current\"\n");
+        assert_eq!(
+            current.shared_repository(Some(&jujutsu)),
+            Some(jujutsu.clone())
+        );
+        assert_eq!(current.shared_repository(Some(&git)), None);
+        assert_eq!(current.shared_repository(None), None);
+        for isolated in [
+            Settings::default().workspace,
+            config("[workspace]\nrepository = \"isolated\"\n"),
+        ] {
+            assert_eq!(isolated.shared_repository(Some(&jujutsu)), None);
+        }
+        assert!(toml::from_str::<Settings>("[workspace]\nrepository = \"mine\"\n").is_err());
+
+        let path = directory.path().join("config.toml");
+        let mut settings = Settings::default();
+        settings.workspace.repository = WorkspaceRepository::Current;
         save(&path, &settings).unwrap();
         assert_eq!(load(&path).unwrap(), settings);
     }

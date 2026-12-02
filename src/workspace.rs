@@ -29,6 +29,8 @@ pub struct Locations {
     pub root: PathBuf,
     /// Holds the checkouts instead of `root`, as `<repo>-pr-<number>`.
     pub checkouts: Option<PathBuf>,
+    /// The user's own Jujutsu repository, which new checkouts join as workspaces instead of one under `root`.
+    pub repository: Option<PathBuf>,
 }
 
 /// Returns the review workspace for the PR head, creating it when missing, and refuses one that
@@ -62,13 +64,93 @@ fn ensure_exists_from_remote(
     let root = &locations.root;
     fs::create_dir_all(root).context("Cannot create the review workspace directory")?;
     let root = root.canonicalize()?;
-    let store = root.join("repos").join(&pr.id.repo);
+    let repository = pr.id.repo.rsplit('/').next().unwrap_or(&pr.id.repo);
+    let folder = format!("{repository}-pr-{}", pr.id.number);
+    let exists = match &locations.checkouts {
+        Some(directory) => directory.join(&folder),
+        None => root.join("workspaces").join(&folder),
+    }
+    .exists();
 
-    create_directories(
-        &root,
-        Path::new("repos").join(&pr.id.repo).parent().unwrap(),
-    )?;
-    reject_symlinks(&root, store.strip_prefix(&root)?)?;
+    let (base, workspace) = if exists {
+        let (base, workspace) = checkout_path(locations, &root, &folder)?;
+        let head = owned_head(pr, &workspace)?;
+        // A workspace stays in the repository it was created in, whichever one new workspaces join now.
+        let git_dir = git_dir(&workspace)?;
+        fetch_reviewed(
+            pr,
+            &git_dir,
+            remote,
+            &head_reference(&git_dir, pr.id.number),
+        )?;
+        import(&workspace)?;
+        follow_head(pr, &workspace, &head)?;
+        (base, workspace)
+    } else {
+        let name = format!("pr-{}", pr.id.number);
+        let repository = match &locations.repository {
+            Some(repository) => {
+                release_name(repository, &name)?;
+                // A remote-tracking ref adds no local branch to the user's repository.
+                let reference = format!("refs/remotes/prpr/pr-{}", pr.id.number);
+                fetch_reviewed(pr, &git_dir(repository)?, remote, &reference)?;
+                repository.clone()
+            }
+            None => {
+                let store = isolated_store(pr, &root, remote)?;
+                let reference = format!("refs/heads/prpr-{}", pr.id.number);
+                fetch_reviewed(pr, &git_dir(&store)?, remote, &reference)?;
+                let registered = run(jj(Some(&store)).args(["workspace", "list"]))?;
+                // The repository keeps listing a workspace whose directory was deleted and refuses to add that name again.
+                if registered
+                    .lines()
+                    .any(|line| line.split(':').next() == Some(&name))
+                {
+                    run(jj(Some(&store)).args(["workspace", "forget", &name]))?;
+                }
+                store
+            }
+        };
+        import(&repository)?;
+        let (base, workspace) = checkout_path(locations, &root, &folder)?;
+        run(jj(Some(&repository))
+            .args([
+                "workspace",
+                "add",
+                "--no-colocate",
+                "--name",
+                &name,
+                "-r",
+                &pr.head_sha,
+            ])
+            .arg(&workspace))?;
+        pin(pr, &workspace)?;
+        (base, workspace)
+    };
+    ensure_contained(&base, &workspace)?;
+    Ok(workspace)
+}
+
+/// Returns the directory that holds the checkouts, created when missing, and the checkout's path in it.
+fn checkout_path(locations: &Locations, root: &Path, folder: &str) -> Result<(PathBuf, PathBuf)> {
+    let (base, relative) = match &locations.checkouts {
+        Some(directory) => {
+            fs::create_dir_all(directory)
+                .context("Cannot create the review workspace directory")?;
+            (directory.canonicalize()?, PathBuf::new())
+        }
+        None => (root.to_path_buf(), PathBuf::from("workspaces")),
+    };
+    let workspace = create_directories(&base, &relative)?.join(folder);
+    reject_symlinks(&base, &relative.join(folder))?;
+    Ok((base, workspace))
+}
+
+/// Returns the Jujutsu repository prpr keeps for the PR's repository, created when missing.
+fn isolated_store(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<PathBuf> {
+    let store = root.join("repos").join(&pr.id.repo);
+    create_directories(root, Path::new("repos").join(&pr.id.repo).parent().unwrap())?;
+    reject_symlinks(root, store.strip_prefix(root)?)?;
     if !store.join(".jj").exists() {
         ensure!(
             !store.exists(),
@@ -77,7 +159,7 @@ fn ensure_exists_from_remote(
         );
         run(jj(None).args(["git", "init", "--no-colocate"]).arg(&store))?;
     }
-    ensure_contained(&root, &store)?;
+    ensure_contained(root, &store)?;
     reject_symlinks(&store, Path::new(".jj"))?;
     let remotes = run(jj(Some(&store)).args(["git", "remote", "list"]))?;
     let operation = if remotes
@@ -91,61 +173,60 @@ fn ensure_exists_from_remote(
     run(jj(Some(&store))
         .args(["git", "remote", operation, "origin"])
         .arg(remote))?;
-    let git_dir = git_dir(&store)?;
+    Ok(store)
+}
+
+/// Makes a workspace name available in the user's repository, where only a workspace whose directory is gone may be forgotten.
+fn release_name(repository: &Path, name: &str) -> Result<()> {
+    let listed = run(jj(Some(repository)).args([
+        "workspace",
+        "list",
+        "--ignore-working-copy",
+        "-T",
+        "name ++ \"\\t\" ++ if(root, root) ++ \"\\n\"",
+    ]))?;
+    let Some((_, directory)) = listed
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find(|(listed, _)| *listed == name)
+    else {
+        return Ok(());
+    };
     ensure!(
-        fetch_head(&git_dir, remote, pr.id.number)? == pr.head_sha,
+        !directory.is_empty() && !Path::new(directory).exists(),
+        "{} already has a workspace named {name}; rename it or run `jj workspace forget {name}` so prpr can create its own",
+        repository.display()
+    );
+    run(jj(Some(repository)).args(["workspace", "forget", name]))?;
+    Ok(())
+}
+
+/// Fetches the PR head the review was loaded at, and the diff base when it is missing.
+fn fetch_reviewed(pr: &PullRequest, git_dir: &Path, remote: &OsStr, reference: &str) -> Result<()> {
+    ensure!(
+        fetch_head(git_dir, remote, pr.id.number, reference)? == pr.head_sha,
         "The pull request changed since it was loaded; refresh before checking out"
     );
-    if output(git(&git_dir).args(["cat-file", "-e", &format!("{}^{{commit}}", pr.base_sha)]))
+    if output(git(git_dir).args(["cat-file", "-e", &format!("{}^{{commit}}", pr.base_sha)]))
         .is_err()
     {
-        run(git(&git_dir)
+        run(git(git_dir)
             .args(["fetch", "--quiet", "--no-tags"])
             .arg(remote)
             .arg(&pr.base_sha))
         .context("Cannot fetch the diff's base revision")?;
     }
-    import(&store)?;
+    Ok(())
+}
 
-    let (base, relative) = match &locations.checkouts {
-        Some(directory) => {
-            fs::create_dir_all(directory)
-                .context("Cannot create the review workspace directory")?;
-            (directory.canonicalize()?, PathBuf::new())
-        }
-        None => (root, PathBuf::from("workspaces")),
-    };
-    let repository = pr.id.repo.rsplit('/').next().unwrap_or(&pr.id.repo);
-    let folder = format!("{repository}-pr-{}", pr.id.number);
-    let workspace = create_directories(&base, &relative)?.join(&folder);
-    reject_symlinks(&base, &relative.join(&folder))?;
-    if workspace.exists() {
-        follow_head(pr, &workspace)?;
+/// The ref that tracks the PR head in the repository behind an existing workspace.
+fn head_reference(git_dir: &Path, number: u64) -> String {
+    let isolated = format!("refs/heads/prpr-{number}");
+    if output(git(git_dir).args(["rev-parse", "--verify", "--quiet", &isolated])).is_ok() {
+        isolated
     } else {
-        let name = format!("pr-{}", pr.id.number);
-        let registered = run(jj(Some(&store)).args(["workspace", "list"]))?;
-        // The repository keeps listing a workspace whose directory was deleted and refuses to add that name again.
-        if registered
-            .lines()
-            .any(|line| line.split(':').next() == Some(&name))
-        {
-            run(jj(Some(&store)).args(["workspace", "forget", &name]))?;
-        }
-        run(jj(Some(&store))
-            .args([
-                "workspace",
-                "add",
-                "--no-colocate",
-                "--name",
-                &name,
-                "-r",
-                &pr.head_sha,
-            ])
-            .arg(&workspace))?;
-        pin(pr, &workspace)?;
+        format!("refs/remotes/prpr/pr-{number}")
     }
-    ensure_contained(&base, &workspace)?;
-    Ok(workspace)
 }
 
 const PIN: &str = ".jj/prpr-pin";
@@ -166,8 +247,7 @@ fn write_pin(workspace: &Path, label: &str, head: &str) -> Result<()> {
 }
 
 /// Fetches the pull request's current head into the repository and returns its commit.
-fn fetch_head(git_dir: &Path, remote: &OsStr, number: u64) -> Result<String> {
-    let reference = format!("refs/heads/prpr-{number}");
+fn fetch_head(git_dir: &Path, remote: &OsStr, number: u64, reference: &str) -> Result<String> {
     let mut fetch = git(git_dir);
     fetch
         .args(["fetch", "--quiet", "--no-tags"])
@@ -175,7 +255,7 @@ fn fetch_head(git_dir: &Path, remote: &OsStr, number: u64) -> Result<String> {
         .arg(format!("+refs/pull/{number}/head:{reference}"));
     run(&mut fetch)
         .context("Cannot fetch the pull request; check gh authentication and repository access")?;
-    Ok(run(git(git_dir).args(["rev-parse", &reference]))?
+    Ok(run(git(git_dir).args(["rev-parse", reference]))?
         .trim()
         .to_owned())
 }
@@ -246,7 +326,13 @@ fn sync_from_remote(directory: &Path, rebase: bool, remote: Option<&OsStr>) -> R
         .context("Cannot read which pull request this review workspace belongs to")?;
     validate_repository(repository)?;
     let github = OsString::from(format!("https://github.com/{repository}"));
-    let to = fetch_head(&git_dir(&workspace)?, remote.unwrap_or(&github), number)?;
+    let git_dir = git_dir(&workspace)?;
+    let to = fetch_head(
+        &git_dir,
+        remote.unwrap_or(&github),
+        number,
+        &head_reference(&git_dir, number),
+    )?;
     import(&workspace)?;
 
     let parent = working_copy_parent(&workspace)?;
@@ -279,6 +365,9 @@ fn sync_from_remote(directory: &Path, rebase: bool, remote: Option<&OsStr>) -> R
     }
     write_pin(&workspace, &label, &to)?;
     let new_commits = revisions(&workspace, &format!("{from}..{to}"))?.len();
+    if parent != to {
+        abandon_superseded(&workspace, &from)?;
+    }
     Ok(Synced {
         label,
         from,
@@ -302,8 +391,8 @@ fn revisions(workspace: &Path, revset: &str) -> Result<Vec<String>> {
     .collect())
 }
 
-/// Moves a workspace that is still where it was last positioned, without local changes, onto the PR's current head.
-fn follow_head(pr: &PullRequest, workspace: &Path) -> Result<()> {
+/// Returns the head a workspace was last positioned on, refusing a directory that is not this PR's workspace.
+fn owned_head(pr: &PullRequest, workspace: &Path) -> Result<String> {
     reject_unsafe_workspace(workspace)?;
     let Some((label, head)) = pinned(workspace)? else {
         bail!(
@@ -317,6 +406,11 @@ fn follow_head(pr: &PullRequest, workspace: &Path) -> Result<()> {
         workspace.display(),
         pin_label(pr)
     );
+    Ok(head)
+}
+
+/// Moves a workspace that is still on `head`, where it was last positioned, without local changes, onto the PR's current head.
+fn follow_head(pr: &PullRequest, workspace: &Path, head: &str) -> Result<()> {
     let parent = working_copy_parent(workspace)?;
     if parent == pr.head_sha {
         if head != pr.head_sha {
@@ -325,6 +419,21 @@ fn follow_head(pr: &PullRequest, workspace: &Path) -> Result<()> {
     } else if head == parent && !has_local_changes(workspace)? {
         run(jj(Some(workspace)).args(["new", &pr.head_sha]))?;
         pin(pr, workspace)?;
+        abandon_superseded(workspace, head)?;
+    }
+    Ok(())
+}
+
+/// Abandons the commits of a PR head that a force push replaced, unless a bookmark, a tag, or other work still needs them.
+fn abandon_superseded(workspace: &Path, head: &str) -> Result<()> {
+    let superseded = revisions(
+        workspace,
+        &format!(
+            "(mutable() & ::{head} & ::visible_heads()) ~ ::((visible_heads() ~ {head}) | bookmarks() | remote_bookmarks() | tags())"
+        ),
+    )?;
+    if !superseded.is_empty() {
+        run(jj(Some(workspace)).arg("abandon").args(&superseded))?;
     }
     Ok(())
 }
@@ -800,6 +909,7 @@ mod tests {
             Locations {
                 root: self.root.clone(),
                 checkouts: None,
+                repository: None,
             }
         }
 
@@ -1194,6 +1304,7 @@ mod tests {
         let locations = Locations {
             root: fixture.root.clone(),
             checkouts: Some(checkouts.clone()),
+            repository: None,
         };
         let workspace =
             prepare_from_remote(&fixture.pr, &locations, fixture.source.as_os_str()).unwrap();
@@ -1219,6 +1330,7 @@ mod tests {
         let locations = Locations {
             root: fixture.root.clone(),
             checkouts: Some(fixture.source.join("..")),
+            repository: None,
         };
         let workspace =
             prepare_from_remote(&fixture.pr, &locations, fixture.source.as_os_str()).unwrap();
@@ -1279,6 +1391,190 @@ mod tests {
             &["switch", "--detach", "--quiet", &fixture.pr.base_sha],
         );
         clone
+    }
+
+    /// A Jujutsu repository of the reviewer's own, cloned from the PR's repository, with checkouts placed beside it.
+    fn shared(fixture: &Fixture) -> (PathBuf, Locations) {
+        let clone = clone_at_base(fixture, "jj-clone");
+        // Only the fetch for the review brings the PR's commits into this repository.
+        fixture_git(&clone, &["branch", "--quiet", "-D", "main"]);
+        fixture_git(&clone, &["remote", "set-head", "origin", "--delete"]);
+        fixture_git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        run(jj(Some(&clone)).args(["git", "init", "--colocate"])).unwrap();
+        let locations = Locations {
+            root: fixture.root.clone(),
+            checkouts: Some(clone.join("..")),
+            repository: Some(clone.clone()),
+        };
+        (clone, locations)
+    }
+
+    fn workspace_names(repository: &Path) -> Vec<String> {
+        run(jj(Some(repository)).args(["workspace", "list", "-T", "name ++ \"\\n\""]))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_workspace_can_join_the_repository_prpr_was_started_in() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let (clone, locations) = shared(&fixture);
+        fs::write(clone.join("work.txt"), "in progress\n").unwrap();
+        let remotes = run(jj(Some(&clone)).args(["git", "remote", "list"])).unwrap();
+
+        let workspace = prepare_from_remote(&fixture.pr, &locations, remote).unwrap();
+        assert_eq!(
+            workspace,
+            clone
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join("review-fixture-pr-42")
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+        assert_eq!(workspace_names(&clone), ["default", "pr-42"]);
+        assert_eq!(
+            fs::read_to_string(clone.join("work.txt")).unwrap(),
+            "in progress\n"
+        );
+        assert_eq!(
+            fixture_git(&clone, &["rev-parse", "HEAD"]),
+            fixture.pr.base_sha
+        );
+        assert_eq!(fixture_git(&clone, &["branch", "--list", "prpr-*"]), "");
+        assert_eq!(
+            run(jj(Some(&clone)).args(["git", "remote", "list"])).unwrap(),
+            remotes
+        );
+        assert!(!fixture.root.join("repos").exists());
+
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+        assert_eq!(
+            prepare_from_remote(&second, &locations, remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+
+        fs::write(fixture.source.join("new name.rs"), "third push\n").unwrap();
+        let third = fixture.push("Push once more");
+        let synced = sync_from_remote(&workspace, false, Some(remote)).unwrap();
+        assert_eq!((synced.from, synced.to), (second.head_sha, third.head_sha));
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "third push\n"
+        );
+        assert_eq!(fixture_git(&clone, &["branch", "--list", "prpr-*"]), "");
+    }
+
+    #[test]
+    fn a_force_push_leaves_no_stray_commits_in_the_shared_repository() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let (clone, locations) = shared(&fixture);
+        let workspace = prepare_from_remote(&fixture.pr, &locations, remote).unwrap();
+        let visible = |sha: &str| {
+            !revisions(&clone, &format!("{sha} & ::visible_heads()"))
+                .unwrap()
+                .is_empty()
+        };
+        assert!(visible(&fixture.pr.head_sha));
+
+        fixture_git(&fixture.source, &["reset", "--hard", &fixture.pr.base_sha]);
+        fs::write(fixture.source.join("old(name).rs"), "rewritten history\n").unwrap();
+        let rewritten = fixture.push("Rewrite the PR");
+        prepare_from_remote(&rewritten, &locations, remote).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("old(name).rs")).unwrap(),
+            "rewritten history\n"
+        );
+        assert!(!visible(&fixture.pr.head_sha));
+        assert!(visible(&rewritten.head_sha));
+        assert!(visible(&fixture.pr.base_sha));
+
+        run(jj(Some(&clone)).args(["bookmark", "create", "keep", "-r", &rewritten.head_sha]))
+            .unwrap();
+        fixture_git(&fixture.source, &["reset", "--hard", &fixture.pr.base_sha]);
+        fs::write(fixture.source.join("old(name).rs"), "rewritten again\n").unwrap();
+        let again = fixture.push("Rewrite the PR again");
+        sync_from_remote(&workspace, false, Some(remote)).unwrap();
+        assert_eq!(working_copy_parent(&workspace).unwrap(), again.head_sha);
+        assert!(visible(&rewritten.head_sha));
+    }
+
+    #[test]
+    fn an_existing_workspace_stays_in_the_repository_it_was_created_in() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let (clone, locations) = shared(&fixture);
+        let isolated = Locations {
+            repository: None,
+            ..locations.clone()
+        };
+        let workspace = prepare_from_remote(&fixture.pr, &isolated, remote).unwrap();
+        assert_eq!(workspace_names(&clone), ["default"]);
+
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+        assert_eq!(
+            prepare_from_remote(&second, &locations, remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+        assert_eq!(workspace_names(&clone), ["default"]);
+    }
+
+    #[test]
+    fn a_shared_repository_keeps_its_own_workspace_of_the_same_name() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let (clone, locations) = shared(&fixture);
+        let mine = clone.parent().unwrap().join("mine");
+        run(jj(Some(&clone))
+            .args(["workspace", "add", "--name", "pr-42"])
+            .arg(&mine))
+        .unwrap();
+
+        let error = prepare_from_remote(&fixture.pr, &locations, remote).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already has a workspace named pr-42"),
+            "{error}"
+        );
+        assert_eq!(workspace_names(&clone), ["default", "pr-42"]);
+        assert!(mine.join(".jj").exists());
+    }
+
+    #[test]
+    fn a_deleted_shared_workspace_is_created_again() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let (clone, locations) = shared(&fixture);
+        let workspace = prepare_from_remote(&fixture.pr, &locations, remote).unwrap();
+        fs::remove_dir_all(&workspace).unwrap();
+        assert_eq!(
+            prepare_from_remote(&fixture.pr, &locations, remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+        assert_eq!(workspace_names(&clone), ["default", "pr-42"]);
     }
 
     #[test]
