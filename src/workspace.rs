@@ -1,5 +1,5 @@
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -13,16 +13,38 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::model::{ChangedFile, PullRequest, Side};
 
+/// How a review workspace differs from the pull request head it was created for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drift {
+    /// The working copy is no longer a direct child of the PR head.
+    Revision,
+    /// Files were changed on top of the PR head.
+    LocalChanges,
+}
+
+/// Returns the review workspace for the PR head, creating it when missing, and refuses one that
+/// no longer matches that head.
 pub fn prepare(pr: &PullRequest, root: &Path) -> Result<PathBuf> {
-    validate_pr(pr)?;
-    prepare_from_remote(
-        pr,
-        root,
-        OsStr::new(&format!("https://github.com/{}", pr.id.repo)),
-    )
+    prepare_from_remote(pr, root, &github_remote(pr))
+}
+
+/// Returns the review workspace for the PR head, creating it when missing, even if it has since
+/// drifted from that head.
+pub fn ensure_exists(pr: &PullRequest, root: &Path) -> Result<PathBuf> {
+    ensure_exists_from_remote(pr, root, &github_remote(pr))
+}
+
+fn github_remote(pr: &PullRequest) -> OsString {
+    format!("https://github.com/{}", pr.id.repo).into()
 }
 
 fn prepare_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<PathBuf> {
+    let workspace = ensure_exists_from_remote(pr, root, remote)?;
+    validate_workspace(pr, &workspace)?;
+    Ok(workspace)
+}
+
+fn ensure_exists_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<PathBuf> {
     validate_pr(pr)?;
     fs::create_dir_all(root).context("Cannot create the review workspace directory")?;
     let root = root.canonicalize()?;
@@ -102,18 +124,13 @@ fn prepare_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<
             .arg(&workspace))?;
     }
     ensure_contained(&root, &workspace)?;
-    validate_workspace(pr, &workspace)?;
     Ok(workspace)
 }
 
 /// Puts the PR head in the repository prpr was launched from, so tools that read the working
 /// tree see the reviewed code; returns what was done for the status line.
 pub fn checkout_here(pr: &PullRequest, repository: &Path) -> Result<String> {
-    checkout_here_from_remote(
-        pr,
-        repository,
-        OsStr::new(&format!("https://github.com/{}", pr.id.repo)),
-    )
+    checkout_here_from_remote(pr, repository, &github_remote(pr))
 }
 
 fn checkout_here_from_remote(
@@ -239,6 +256,20 @@ pub fn editor_location(
 }
 
 fn validate_workspace(pr: &PullRequest, workspace: &Path) -> Result<()> {
+    match drift(pr, workspace)? {
+        None => Ok(()),
+        Some(Drift::Revision) => bail!(
+            "The review workspace is on a different revision; its contents were preserved at {}",
+            workspace.display()
+        ),
+        Some(Drift::LocalChanges) => bail!(
+            "The review workspace has local changes; its contents were preserved at {}. Save or move those changes before opening the reviewed revision",
+            workspace.display()
+        ),
+    }
+}
+
+pub fn drift(pr: &PullRequest, workspace: &Path) -> Result<Option<Drift>> {
     ensure!(
         !fs::symlink_metadata(workspace)?.file_type().is_symlink(),
         "Refusing a symlink as the review workspace"
@@ -252,18 +283,11 @@ fn validate_workspace(pr: &PullRequest, workspace: &Path) -> Result<()> {
         "-T",
         "commit_id ++ \"\\n\"",
     ]))?;
-    ensure!(
-        parent.trim() == pr.head_sha,
-        "The review workspace is on a different revision; its contents were preserved at {}",
-        workspace.display()
-    );
+    if parent.trim() != pr.head_sha {
+        return Ok(Some(Drift::Revision));
+    }
     let changes = run(jj(Some(workspace)).args(["diff", "--summary", "-r", "@"]))?;
-    ensure!(
-        changes.trim().is_empty(),
-        "The review workspace has local changes; its contents were preserved at {}. Save or move those changes before opening the reviewed revision",
-        workspace.display()
-    );
-    Ok(())
+    Ok((!changes.trim().is_empty()).then_some(Drift::LocalChanges))
 }
 
 fn validate_pr(pr: &PullRequest) -> Result<()> {
@@ -606,6 +630,53 @@ mod tests {
             "local review edit\n"
         );
         assert!(editor_location(&fixture.pr, &file, &Side::Right, 1, &workspace).is_err());
+    }
+
+    #[test]
+    fn an_edited_workspace_can_still_be_located_but_not_prepared() {
+        let fixture = Fixture::new();
+        let workspace =
+            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
+                .unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+
+        fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
+        assert_eq!(
+            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
+                .unwrap(),
+            workspace
+        );
+        assert!(
+            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "local review edit\n"
+        );
+    }
+
+    #[test]
+    fn drift_tells_local_changes_from_a_moved_revision() {
+        let fixture = Fixture::new();
+        let workspace =
+            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
+                .unwrap();
+        assert_eq!(drift(&fixture.pr, &workspace).unwrap(), None);
+
+        fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
+        assert_eq!(
+            drift(&fixture.pr, &workspace).unwrap(),
+            Some(Drift::LocalChanges)
+        );
+
+        run(jj(Some(&workspace)).args(["new"])).unwrap();
+        assert_eq!(
+            drift(&fixture.pr, &workspace).unwrap(),
+            Some(Drift::Revision)
+        );
     }
 
     fn clone_at_base(fixture: &Fixture, name: &str) -> PathBuf {

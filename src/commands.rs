@@ -238,6 +238,14 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                 .disabled_if(app.busy, busy)
                 .disabled_if(app.demo, "Checkout is unavailable in the offline demo"),
                 Command::new(
+                    "Open a shell in the review workspace",
+                    "S",
+                    'S',
+                    "terminal cd directory run tests workspace",
+                )
+                .disabled_if(app.busy, busy)
+                .disabled_if(app.demo, "The workspace is unavailable in the offline demo"),
+                Command::new(
                     "Add GitHub review comment draft",
                     "c",
                     'c',
@@ -303,6 +311,17 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
             .disabled_if(app.review.is_none(), "Wait for the diff to load")
             .disabled_if(app.busy, busy)
             .disabled_if(app.demo, "Checkout is unavailable in the offline demo"),
+        );
+        commands.push(
+            Command::new(
+                "Open a shell in the review workspace",
+                "S",
+                'S',
+                "terminal cd directory run tests workspace",
+            )
+            .disabled_if(app.review.is_none(), "Wait for the diff to load")
+            .disabled_if(app.busy, busy)
+            .disabled_if(app.demo, "The workspace is unavailable in the offline demo"),
         );
     }
     if app.overview.is_some() {

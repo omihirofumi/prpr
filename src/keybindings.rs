@@ -144,6 +144,7 @@ specs! {
     ("comment", "GitHub comment draft / local note", D, ["c"]),
     ("local_note", "Add local note", D, ["C"]),
     ("checkout", "Check out the PR in this repository", REVIEW, ["w"]),
+    ("workspace_shell", "Open a shell in the review workspace", REVIEW, ["S"]),
     ("open_file", "Open source in editor", D, ["gf", "e"]),
     ("copy_selection", "Copy selected lines as Markdown", D, ["y"]),
     ("search", "Search in the current file", D, ["/"]),

@@ -5,7 +5,7 @@ mod app;
 #[path = "../src/store.rs"]
 mod store;
 
-use app::{Action, App, Dialog};
+use app::{Action, AfterPrepare, App, Dialog};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -153,7 +153,7 @@ fn asynchronous_editor_request_keeps_the_original_file_and_line() {
     app.loaded(app::demo_data()).unwrap();
     let target = match app.key(key(KeyCode::Char('e'))).unwrap() {
         Action::Prepare {
-            open_editor: Some(target),
+            then: AfterPrepare::Editor(target),
             ..
         } => target,
         _ => panic!("Opening Helix must capture the selected diff location"),
@@ -499,11 +499,21 @@ fn checkout_targets_the_launch_repository_when_it_holds_the_pr() {
         }
         _ => panic!("w should check out in the launch repository"),
     }
+    assert!(
+        matches!(
+            app.key(key(KeyCode::Char('S'))).unwrap(),
+            Action::Prepare {
+                then: AfterPrepare::Shell,
+                ..
+            }
+        ),
+        "The shell uses the isolated workspace even inside a checkout of the PR's repository"
+    );
     app.checkout = Some((dir.path().join("launch"), "someone/else".into()));
     assert!(matches!(
         app.key(key(KeyCode::Char('w'))).unwrap(),
         Action::Prepare {
-            open_editor: None,
+            then: AfterPrepare::Nothing,
             ..
         }
     ));

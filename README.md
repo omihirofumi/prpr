@@ -434,6 +434,7 @@ Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the
 | `#` | Open a PR by number in the selected repository |
 | `o` | Open the selected PR or saved item |
 | `w` / `e` | Check out the PR in this repository / open source in your editor |
+| `S` | Open a shell in the review workspace; `exit` returns to the review |
 | `c` / `D` | Compose comment / comments list starting at drafts |
 | `s` | Preview and submit review |
 | `u` | Recover a submission with an unknown result |
@@ -487,9 +488,11 @@ If prpr was started outside a checkout of the PR's repository, `w` prepares an i
 
 ## Local workspaces and drafts
 
-The application creates its own Jujutsu repositories and revision-specific review workspaces in the platform's local application-data directory. These workspaces back `[editor] open_in = "workspace"` and `w` outside a checkout of the PR's repository; they never change the repository you launched prpr from. Override the data location with `--workspace-root /path/to/review-data`.
+The application creates its own Jujutsu repositories and revision-specific review workspaces in the platform's local application-data directory. These workspaces back `S`, `[editor] open_in = "workspace"`, and `w` outside a checkout of the PR's repository; they never change the repository you launched prpr from. Override the data location with `--workspace-root /path/to/review-data`.
 
-The workspace path appears after checkout. Open a shell there to run tests or inspect additional files. If that workspace has local edits or has moved to another revision, the app refuses to reuse it and reports the preserved path.
+Press `S` on Overview, AI Guide, or Diff to open a shell in the workspace for the PR head, so you can run tests or inspect additional files. The first press prepares the workspace; prpr then steps aside while the shell runs, and `exit` returns to the review where you left it. The shell is your `$SHELL`, or `/bin/sh` when that is unset. `S` uses the isolated workspace even inside a checkout of the PR's repository.
+
+The workspace path appears after checkout. If that workspace has local edits or has moved to another revision, `w` and `gf` refuse to reuse it and report the preserved path. `S` still opens it, with a warning, so you can save or move those changes.
 
 Drafts are written atomically and scoped to the repository, PR number, head SHA, and diff-base SHA. They survive restarts. Refreshing to a different revision leaves previous drafts on disk and starts a separate set; it does not move comments to potentially unrelated lines.
 

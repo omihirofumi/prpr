@@ -233,7 +233,7 @@ pub(crate) enum JobResult {
     Activity(Result<String>),
     Prepared {
         result: Result<PathBuf>,
-        open_editor: Option<Box<app::EditorTarget>>,
+        then: app::AfterPrepare,
     },
     CheckedOut(Result<String>),
     Submitted {
@@ -621,14 +621,18 @@ pub fn run() -> Result<()> {
                 }
                 JobResult::Prepared {
                     result: Ok(path),
-                    open_editor,
+                    then,
                 } => {
                     if let Some(review) = &mut app.review {
                         review.workspace = Some(path.clone());
                     }
                     app.message(format!("Review workspace: {}", path.display()), false);
-                    if let Some(target) = open_editor {
-                        open_editor_action(&mut app, &mut terminal, *target);
+                    match then {
+                        app::AfterPrepare::Nothing => {}
+                        app::AfterPrepare::Editor(target) => {
+                            open_editor_action(&mut app, &mut terminal, *target)
+                        }
+                        app::AfterPrepare::Shell => open_shell_action(&mut app, &mut terminal),
                     }
                 }
                 JobResult::CheckedOut(Ok(summary)) => app.message(summary, false),
@@ -1662,6 +1666,10 @@ fn dispatch(
         open_editor_action(app, terminal, *target);
         return Ok(());
     }
+    if matches!(action, Action::OpenShell) {
+        open_shell_action(app, terminal);
+        return Ok(());
+    }
     match action {
         Action::RefreshLocal => {
             if app.busy {
@@ -1834,18 +1842,19 @@ fn dispatch(
                 )));
             });
         }
-        Action::Prepare { pr, open_editor } => {
+        Action::Prepare { pr, then } => {
             app.message(
                 "Preparing a Jujutsu workspace at the reviewed revision...",
                 false,
             );
             let root = app.root.join("workspaces");
             thread::spawn(move || {
-                let result = workspace::prepare(&pr, &root);
-                let _ = sender.send(JobResult::Prepared {
-                    result,
-                    open_editor,
-                });
+                let result = if matches!(then, app::AfterPrepare::Shell) {
+                    workspace::ensure_exists(&pr, &root)
+                } else {
+                    workspace::prepare(&pr, &root)
+                };
+                let _ = sender.send(JobResult::Prepared { result, then });
             });
         }
         Action::PostComment { id, body } => {
@@ -1922,6 +1931,7 @@ fn dispatch(
         | Action::None
         | Action::Quit
         | Action::OpenEditor(_)
+        | Action::OpenShell
         | Action::LoadDiff
         | Action::Explain { .. }
         | Action::DisableAi
@@ -1980,6 +1990,88 @@ fn read_only_snapshot(directory: &Path, filename: &str, text: &str) -> Result<Pa
     permissions.set_readonly(true);
     std::fs::set_permissions(&path, permissions)?;
     Ok(path)
+}
+
+/// Hands the terminal to `command` until it exits, then restores the review screen.
+fn run_in_foreground(
+    terminal: &mut Tui,
+    command: &mut Command,
+    name: &str,
+    banner: Option<&str>,
+) -> Result<std::process::ExitStatus> {
+    disable_raw_mode()?;
+    leave_screen()?;
+    let status = (|| {
+        if let Some(banner) = banner {
+            use std::io::Write;
+            writeln!(tty()?, "{banner}")?;
+        }
+        command
+            .stdin(std::process::Stdio::from(tty()?))
+            .stdout(std::process::Stdio::from(tty()?))
+            .stderr(std::process::Stdio::from(tty()?))
+            .status()
+    })()
+    .with_context(|| format!("Cannot start {name}; ensure it is on PATH"));
+    enable_raw_mode()?;
+    enter_screen()?;
+    terminal.resize(terminal.size()?.into())?;
+    status
+}
+
+fn shell_program(shell: Option<std::ffi::OsString>) -> PathBuf {
+    shell
+        .filter(|shell| !shell.is_empty())
+        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from)
+}
+
+fn shell_banner(pr: &PullRequest, workspace: &Path, drift: Option<workspace::Drift>) -> String {
+    let mut banner = format!(
+        "prpr: shell in {} ({} #{}). Type `exit` to return to the review.",
+        workspace.display(),
+        pr.id.repo,
+        pr.id.number
+    );
+    match drift {
+        None => {}
+        Some(workspace::Drift::LocalChanges) => banner.push_str(
+            "\nprpr: warning: this workspace has local changes, so it no longer matches the reviewed revision.",
+        ),
+        Some(workspace::Drift::Revision) => banner.push_str(
+            "\nprpr: warning: this workspace is on a different revision than the PR head.",
+        ),
+    }
+    banner
+}
+
+fn open_shell_action(app: &mut App, terminal: &mut Tui) {
+    let result = (|| -> Result<()> {
+        let review = app.review.as_ref().context("No review is open")?;
+        let workspace = review
+            .workspace
+            .as_ref()
+            .context("Prepare the review workspace first")?;
+        let pr = &review.data.pr;
+        let banner = shell_banner(pr, workspace, workspace::drift(pr, workspace)?);
+        let shell = shell_program(std::env::var_os("SHELL"));
+        let mut command = Command::new(&shell);
+        command.current_dir(workspace);
+        // The exit status is that of the last command typed, so it says nothing about the shell.
+        run_in_foreground(
+            terminal,
+            &mut command,
+            &shell.display().to_string(),
+            Some(&banner),
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => app.message(
+            "Returned from the workspace shell. Review position preserved.",
+            false,
+        ),
+        Err(error) => app.message(format!("{error:#}"), true),
+    }
 }
 
 fn open_editor_action(app: &mut App, terminal: &mut Tui, target: app::EditorTarget) {
@@ -2096,22 +2188,7 @@ fn open_editor_action(app: &mut App, terminal: &mut Tui, target: app::EditorTarg
             app.editor_snapshots.extend(snapshot_directory);
             return Ok(format!("Opened in {name}. {source}").trim_end().to_owned());
         }
-        disable_raw_mode()?;
-        leave_screen()?;
-        let result = command
-            .stdin(std::process::Stdio::from(tty()?))
-            .stdout(std::process::Stdio::from(tty()?))
-            .stderr(std::process::Stdio::from(tty()?))
-            .status()
-            .with_context(|| format!("Cannot start {name}; ensure it is on PATH"));
-        let resume = (|| -> Result<()> {
-            enable_raw_mode()?;
-            enter_screen()?;
-            terminal.resize(terminal.size()?.into())?;
-            Ok(())
-        })();
-        resume?;
-        if !result?.success() {
+        if !run_in_foreground(terminal, &mut command, &name, None)?.success() {
             bail!("{name} exited unsuccessfully");
         }
         Ok(if source.is_empty() {
@@ -2263,6 +2340,35 @@ mod tests {
         );
         assert_eq!(app.chat.error.as_deref(), Some("kept"));
         assert!(!app.watch_loading);
+    }
+
+    #[test]
+    fn workspace_shell_uses_the_login_shell_or_falls_back_to_sh() {
+        assert_eq!(
+            shell_program(Some("/bin/zsh".into())),
+            PathBuf::from("/bin/zsh")
+        );
+        assert_eq!(shell_program(Some("".into())), PathBuf::from("/bin/sh"));
+        assert_eq!(shell_program(None), PathBuf::from("/bin/sh"));
+    }
+
+    #[test]
+    fn workspace_shell_banner_warns_only_when_the_workspace_drifted() {
+        let pr = app::demo_data().pr;
+        let path = Path::new("/reviews/pr-42");
+        let clean = shell_banner(&pr, path, None);
+        assert!(clean.contains("/reviews/pr-42"));
+        assert!(clean.contains("example/service #42"));
+        assert!(clean.contains("exit"));
+        assert!(!clean.contains("warning"));
+        assert!(
+            shell_banner(&pr, path, Some(workspace::Drift::LocalChanges))
+                .contains("warning: this workspace has local changes")
+        );
+        assert!(
+            shell_banner(&pr, path, Some(workspace::Drift::Revision))
+                .contains("warning: this workspace is on a different revision")
+        );
     }
 
     #[test]

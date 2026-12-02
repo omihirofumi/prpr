@@ -425,6 +425,13 @@ pub struct Selection {
     pub extending: bool,
 }
 
+/// What to do once the review workspace is ready.
+pub enum AfterPrepare {
+    Nothing,
+    Editor(Box<EditorTarget>),
+    Shell,
+}
+
 pub struct EditorTarget {
     pub file: ChangedFile,
     pub side: Side,
@@ -1370,8 +1377,10 @@ pub enum Action {
     },
     Prepare {
         pr: PullRequest,
-        open_editor: Option<Box<EditorTarget>>,
+        then: AfterPrepare,
     },
+    /// Start a shell in the review workspace prepared for the open PR.
+    OpenShell,
     /// Check the PR head out in the repository prpr was launched from.
     CheckoutHere {
         pr: PullRequest,
@@ -2300,6 +2309,19 @@ impl App {
             }
             return self.open_selected(true);
         }
+        if self.overview.is_some()
+            && self.tab != PageTab::Diff
+            && key.code == KeyCode::Char('S')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            if self.review.is_none() {
+                self.message("Wait for the diff to load before opening a shell", true);
+                return Ok(Action::None);
+            }
+            return self.open_shell();
+        }
         if self.overview.is_some() && self.tab != PageTab::Diff {
             return self.overview_key(key);
         }
@@ -2592,6 +2614,7 @@ impl App {
             KeyCode::Char('w') | KeyCode::Char('e') if !self.busy => {
                 return self.open_selected(key.code == KeyCode::Char('w'));
             }
+            KeyCode::Char('S') => return self.open_shell(),
             KeyCode::Char('s') if !self.busy => {
                 if store::attempt(&self.root, &review.data.pr)?.is_some() {
                     self.message("Inspect published reviews, then recover the previous submission from the command palette before retrying.", true);
@@ -2708,6 +2731,36 @@ impl App {
         Ok(Action::None)
     }
 
+    fn open_shell(&mut self) -> Result<Action> {
+        if self.busy {
+            return Ok(Action::None);
+        }
+        let Some(review) = &self.review else {
+            return Ok(Action::None);
+        };
+        if self.demo {
+            self.message(
+                "Demo is offline. Workspace and editor actions require a real PR.",
+                true,
+            );
+            return Ok(Action::None);
+        }
+        if review.data.source.is_local() {
+            self.message(
+                "A workspace shell needs a GitHub PR; a local review already uses your working copy",
+                true,
+            );
+            return Ok(Action::None);
+        }
+        if review.workspace.is_some() {
+            return Ok(Action::OpenShell);
+        }
+        Ok(Action::Prepare {
+            pr: review.data.pr.clone(),
+            then: AfterPrepare::Shell,
+        })
+    }
+
     fn open_selected(&mut self, prepare_only: bool) -> Result<Action> {
         if self.busy {
             return Ok(Action::None);
@@ -2740,10 +2793,10 @@ impl App {
             }
             return Ok(Action::Prepare {
                 pr: review.data.pr.clone(),
-                open_editor: if prepare_only {
-                    None
+                then: if prepare_only {
+                    AfterPrepare::Nothing
                 } else {
-                    Some(review.editor_target()?)
+                    AfterPrepare::Editor(review.editor_target()?)
                 },
             });
         }
@@ -4342,7 +4395,7 @@ mod tests {
         app.settings.editor.open_in = OpenIn::Workspace;
         match app.key(key('e')).unwrap() {
             Action::Prepare {
-                open_editor: Some(target),
+                then: AfterPrepare::Editor(target),
                 ..
             } => {
                 assert_eq!(target.side, Side::Left);
@@ -4354,6 +4407,103 @@ mod tests {
         assert!(matches!(app.key(key('e')).unwrap(), Action::OpenEditor(_)));
         app.busy = true;
         assert!(matches!(app.key(key('e')).unwrap(), Action::None));
+    }
+
+    #[test]
+    fn shell_key_prepares_the_workspace_then_reuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), false);
+        app.loaded(demo_data()).unwrap();
+        assert!(matches!(
+            app.key(key('S')).unwrap(),
+            Action::Prepare {
+                then: AfterPrepare::Shell,
+                ..
+            }
+        ));
+        app.review.as_mut().unwrap().workspace = Some(dir.path().into());
+        assert!(matches!(app.key(key('S')).unwrap(), Action::OpenShell));
+        app.busy = true;
+        assert!(matches!(app.key(key('S')).unwrap(), Action::None));
+    }
+
+    #[test]
+    fn shell_key_works_from_the_overview_once_the_diff_has_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), false);
+        let data = demo_data();
+        app.opened(prpr::model::PrOverview {
+            id: data.pr.id.clone(),
+            title: data.pr.title.clone(),
+            body: data.pr.body.clone(),
+            url: data.pr.url.clone(),
+            author: data.pr.author.clone(),
+            head_sha: data.pr.head_sha.clone(),
+            base_tip_sha: data.pr.base_sha.clone(),
+            draft: data.pr.draft,
+            state: "OPEN".into(),
+            changed_files: 2,
+            additions: 11,
+            deletions: 2,
+        });
+        assert!(matches!(app.key(key('S')).unwrap(), Action::None));
+        assert!(app.error);
+        app.accept_diff(data).unwrap();
+        assert!(matches!(app.tab, PageTab::Overview));
+        assert!(matches!(
+            app.key(key('S')).unwrap(),
+            Action::Prepare {
+                then: AfterPrepare::Shell,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shell_key_is_refused_without_a_github_pr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut demo = App::new(dir.path().into(), true);
+        demo.loaded(demo_data()).unwrap();
+        assert!(matches!(demo.key(key('S')).unwrap(), Action::None));
+        assert!(demo.error);
+
+        let mut local = App::new(dir.path().into(), false);
+        let mut data = demo_data();
+        data.source = prpr::model::ReviewSource::Local {
+            repository: dir.path().into(),
+            label: "@".into(),
+        };
+        local.loaded(data).unwrap();
+        assert!(matches!(local.key(key('S')).unwrap(), Action::None));
+        assert!(local.error);
+    }
+
+    #[test]
+    fn palette_offers_the_workspace_shell_only_for_github_prs() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = |app: &App| {
+            commands::available(app, "shell in the review workspace")
+                .into_iter()
+                .next()
+        };
+        let mut app = App::new(dir.path().into(), false);
+        app.loaded(demo_data()).unwrap();
+        let command = shell(&app).expect("A GitHub PR offers the workspace shell");
+        assert_eq!(command.key, key('S'));
+        assert!(command.disabled.is_none());
+
+        let mut demo = App::new(dir.path().into(), true);
+        demo.loaded(demo_data()).unwrap();
+        assert!(shell(&demo).unwrap().disabled.is_some());
+
+        let mut local = App::new(dir.path().into(), false);
+        let mut data = demo_data();
+        data.source = prpr::model::ReviewSource::Local {
+            repository: dir.path().into(),
+            label: "@".into(),
+        };
+        local.loaded(data).unwrap();
+        assert!(shell(&local).is_none());
     }
 
     #[test]
