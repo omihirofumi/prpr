@@ -18,41 +18,51 @@ use crate::model::{ChangedFile, PullRequest, Side};
 pub enum Drift {
     /// The working copy is no longer a direct child of the PR head.
     Revision,
-    /// Files were changed on top of the PR head.
+    /// The working copy has changes that are not part of the pull request.
     LocalChanges,
+}
+
+/// Where review checkouts and the Jujutsu repositories behind them are kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Locations {
+    /// Holds the repositories, and the checkouts unless `checkouts` moves them.
+    pub root: PathBuf,
+    /// Holds the checkouts instead of `root`, as `<repo>-pr-<number>`.
+    pub checkouts: Option<PathBuf>,
 }
 
 /// Returns the review workspace for the PR head, creating it when missing, and refuses one that
 /// no longer matches that head.
-pub fn prepare(pr: &PullRequest, root: &Path) -> Result<PathBuf> {
-    prepare_from_remote(pr, root, &github_remote(pr))
+pub fn prepare(pr: &PullRequest, locations: &Locations) -> Result<PathBuf> {
+    prepare_from_remote(pr, locations, &github_remote(pr))
 }
 
 /// Returns the review workspace for the PR head, creating it when missing, even if it has since
 /// drifted from that head.
-pub fn ensure_exists(pr: &PullRequest, root: &Path) -> Result<PathBuf> {
-    ensure_exists_from_remote(pr, root, &github_remote(pr))
+pub fn ensure_exists(pr: &PullRequest, locations: &Locations) -> Result<PathBuf> {
+    ensure_exists_from_remote(pr, locations, &github_remote(pr))
 }
 
 fn github_remote(pr: &PullRequest) -> OsString {
     format!("https://github.com/{}", pr.id.repo).into()
 }
 
-fn prepare_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<PathBuf> {
-    let workspace = ensure_exists_from_remote(pr, root, remote)?;
+fn prepare_from_remote(pr: &PullRequest, locations: &Locations, remote: &OsStr) -> Result<PathBuf> {
+    let workspace = ensure_exists_from_remote(pr, locations, remote)?;
     validate_workspace(pr, &workspace)?;
     Ok(workspace)
 }
 
-fn ensure_exists_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> Result<PathBuf> {
+fn ensure_exists_from_remote(
+    pr: &PullRequest,
+    locations: &Locations,
+    remote: &OsStr,
+) -> Result<PathBuf> {
     validate_pr(pr)?;
+    let root = &locations.root;
     fs::create_dir_all(root).context("Cannot create the review workspace directory")?;
     let root = root.canonicalize()?;
     let store = root.join("repos").join(&pr.id.repo);
-    let workspace = root
-        .join("workspaces")
-        .join(&pr.id.repo)
-        .join(format!("pr-{}-{}", pr.id.number, pr.head_sha));
 
     create_directories(
         &root,
@@ -105,12 +115,38 @@ fn ensure_exists_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> R
             .arg(&pr.base_sha))
         .context("Cannot fetch the diff's base revision")?;
     }
-    run(jj(Some(&store)).args(["git", "import"]))?;
+    // A force push leaves the old head unreachable, and abandoning it would rebase a workspace still checked out on it.
+    run(jj(Some(&store)).args([
+        "--config",
+        "git.abandon-unreachable-commits=false",
+        "git",
+        "import",
+    ]))?;
 
-    create_directories(&root, workspace.parent().unwrap().strip_prefix(&root)?)?;
-    reject_symlinks(&root, workspace.strip_prefix(&root)?)?;
-    if !workspace.exists() {
-        let name = format!("pr-{}-{}", pr.id.number, pr.head_sha);
+    let (base, relative) = match &locations.checkouts {
+        Some(directory) => {
+            fs::create_dir_all(directory)
+                .context("Cannot create the review workspace directory")?;
+            (directory.canonicalize()?, PathBuf::new())
+        }
+        None => (root, PathBuf::from("workspaces")),
+    };
+    let repository = pr.id.repo.rsplit('/').next().unwrap_or(&pr.id.repo);
+    let folder = format!("{repository}-pr-{}", pr.id.number);
+    let workspace = create_directories(&base, &relative)?.join(&folder);
+    reject_symlinks(&base, &relative.join(&folder))?;
+    if workspace.exists() {
+        follow_head(pr, &workspace)?;
+    } else {
+        let name = format!("pr-{}", pr.id.number);
+        let registered = run(jj(Some(&store)).args(["workspace", "list"]))?;
+        // The repository keeps listing a workspace whose directory was deleted and refuses to add that name again.
+        if registered
+            .lines()
+            .any(|line| line.split(':').next() == Some(&name))
+        {
+            run(jj(Some(&store)).args(["workspace", "forget", &name]))?;
+        }
         run(jj(Some(&store))
             .args([
                 "workspace",
@@ -122,9 +158,66 @@ fn ensure_exists_from_remote(pr: &PullRequest, root: &Path, remote: &OsStr) -> R
                 &pr.head_sha,
             ])
             .arg(&workspace))?;
+        pin(pr, &workspace)?;
     }
-    ensure_contained(&root, &workspace)?;
+    ensure_contained(&base, &workspace)?;
     Ok(workspace)
+}
+
+const PIN: &str = ".jj/prpr-pin";
+
+fn pin_label(pr: &PullRequest) -> String {
+    format!("{} #{}", pr.id.repo, pr.id.number)
+}
+
+/// Records which pull request a workspace belongs to and the head it was positioned on, so a later run can tell its own untouched workspace from another repository's or one the user moved.
+fn pin(pr: &PullRequest, workspace: &Path) -> Result<()> {
+    reject_symlinks(workspace, Path::new(PIN))?;
+    fs::write(
+        workspace.join(PIN),
+        format!("{} {}", pin_label(pr), pr.head_sha),
+    )?;
+    Ok(())
+}
+
+fn pinned(workspace: &Path) -> Result<Option<(String, String)>> {
+    reject_symlinks(workspace, Path::new(PIN))?;
+    let text = match fs::read_to_string(workspace.join(PIN)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(text
+        .trim()
+        .rsplit_once(' ')
+        .map(|(label, head)| (label.to_owned(), head.to_owned())))
+}
+
+/// Moves a workspace that is still where it was last positioned, without local changes, onto the PR's current head.
+fn follow_head(pr: &PullRequest, workspace: &Path) -> Result<()> {
+    reject_unsafe_workspace(workspace)?;
+    let Some((label, head)) = pinned(workspace)? else {
+        bail!(
+            "The review workspace directory was not created by prpr; remove {} to let prpr create it again",
+            workspace.display()
+        );
+    };
+    ensure!(
+        label == pin_label(pr),
+        "The review workspace name is taken by {label}; remove {} before reviewing {}",
+        workspace.display(),
+        pin_label(pr)
+    );
+    let parent = working_copy_parent(workspace)?;
+    if parent == pr.head_sha {
+        if head != pr.head_sha {
+            pin(pr, workspace)?;
+        }
+    } else if head == parent && !has_local_changes(workspace)? {
+        run(jj(Some(workspace)).args(["new", &pr.head_sha]))?;
+        pin(pr, workspace)?;
+    }
+    Ok(())
 }
 
 /// Puts the PR head in the repository prpr was launched from, so tools that read the working
@@ -270,24 +363,40 @@ fn validate_workspace(pr: &PullRequest, workspace: &Path) -> Result<()> {
 }
 
 pub fn drift(pr: &PullRequest, workspace: &Path) -> Result<Option<Drift>> {
+    reject_unsafe_workspace(workspace)?;
+    if has_local_changes(workspace)? {
+        return Ok(Some(Drift::LocalChanges));
+    }
+    Ok((working_copy_parent(workspace)? != pr.head_sha).then_some(Drift::Revision))
+}
+
+fn reject_unsafe_workspace(workspace: &Path) -> Result<()> {
     ensure!(
         !fs::symlink_metadata(workspace)?.file_type().is_symlink(),
         "Refusing a symlink as the review workspace"
     );
-    reject_symlinks(workspace, Path::new(".jj"))?;
-    let parent = run(jj(Some(workspace)).args([
+    reject_symlinks(workspace, Path::new(".jj"))
+}
+
+fn working_copy_parent(workspace: &Path) -> Result<String> {
+    Ok(run(jj(Some(workspace)).args([
         "log",
         "--no-graph",
         "-r",
         "@-",
         "-T",
         "commit_id ++ \"\\n\"",
-    ]))?;
-    if parent.trim() != pr.head_sha {
-        return Ok(Some(Drift::Revision));
-    }
-    let changes = run(jj(Some(workspace)).args(["diff", "--summary", "-r", "@"]))?;
-    Ok((!changes.trim().is_empty()).then_some(Drift::LocalChanges))
+    ]))?
+    .trim()
+    .to_owned())
+}
+
+fn has_local_changes(workspace: &Path) -> Result<bool> {
+    Ok(
+        !run(jj(Some(workspace)).args(["diff", "--summary", "-r", "@"]))?
+            .trim()
+            .is_empty(),
+    )
 }
 
 fn validate_pr(pr: &PullRequest) -> Result<()> {
@@ -572,6 +681,26 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn locations(&self) -> Locations {
+            Locations {
+                root: self.root.clone(),
+                checkouts: None,
+            }
+        }
+
+        /// Commits the source tree as the PR's new head and returns the PR at that head.
+        fn push(&self, message: &str) -> PullRequest {
+            fixture_git(&self.source, &["add", "."]);
+            fixture_git(&self.source, &["commit", "-m", message]);
+            fixture_git(&self.source, &["update-ref", "refs/pull/42/head", "HEAD"]);
+            PullRequest {
+                head_sha: fixture_git(&self.source, &["rev-parse", "HEAD"]),
+                ..self.pr.clone()
+            }
+        }
+    }
+
     fn fixture_git(directory: &Path, args: &[&str]) -> String {
         run(Command::new("git").current_dir(directory).args(args))
             .unwrap()
@@ -583,8 +712,12 @@ mod tests {
     fn prepares_a_pinned_workspace_and_preserves_existing_work() {
         let fixture = Fixture::new();
         fs::write(fixture.source.join("new name.rs"), "ongoing local work\n").unwrap();
-        let workspace =
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).unwrap();
+        let workspace = prepare_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap();
         let remotes = run(jj(Some(&workspace)).args(["git", "remote", "list"])).unwrap();
         assert!(
             remotes.lines().any(|line| line.starts_with("origin ")
@@ -603,7 +736,12 @@ mod tests {
             fixture.pr.head_sha
         );
         assert_eq!(
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).unwrap(),
+            prepare_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .unwrap(),
             workspace
         );
 
@@ -622,8 +760,12 @@ mod tests {
         assert!(fs::metadata(left).unwrap().permissions().readonly());
 
         fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
-        let error = prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
-            .unwrap_err();
+        let error = prepare_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("local changes"));
         assert_eq!(
             fs::read_to_string(workspace.join("new name.rs")).unwrap(),
@@ -635,9 +777,12 @@ mod tests {
     #[test]
     fn an_edited_workspace_can_still_be_located_but_not_prepared() {
         let fixture = Fixture::new();
-        let workspace =
-            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
-                .unwrap();
+        let workspace = ensure_exists_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(workspace.join("new name.rs")).unwrap(),
             "reviewed source\n"
@@ -645,12 +790,21 @@ mod tests {
 
         fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
         assert_eq!(
-            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
-                .unwrap(),
+            ensure_exists_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .unwrap(),
             workspace
         );
         assert!(
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).is_err()
+            prepare_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .is_err()
         );
         assert_eq!(
             fs::read_to_string(workspace.join("new name.rs")).unwrap(),
@@ -661,9 +815,12 @@ mod tests {
     #[test]
     fn drift_tells_local_changes_from_a_moved_revision() {
         let fixture = Fixture::new();
-        let workspace =
-            ensure_exists_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
-                .unwrap();
+        let workspace = ensure_exists_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap();
         assert_eq!(drift(&fixture.pr, &workspace).unwrap(), None);
 
         fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
@@ -677,6 +834,184 @@ mod tests {
             drift(&fixture.pr, &workspace).unwrap(),
             Some(Drift::Revision)
         );
+    }
+
+    #[test]
+    fn one_workspace_per_pr_follows_new_commits_and_keeps_ignored_files() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        fs::write(fixture.source.join(".gitignore"), "build/\n").unwrap();
+        let first = fixture.push("Ignore build output");
+        let workspace = prepare_from_remote(&first, &fixture.locations(), remote).unwrap();
+        assert_eq!(
+            workspace,
+            fixture
+                .root
+                .canonicalize()
+                .unwrap()
+                .join("workspaces/review-fixture-pr-42")
+        );
+        fs::create_dir(workspace.join("build")).unwrap();
+        fs::write(workspace.join("build/cache"), "kept\n").unwrap();
+        assert_eq!(drift(&first, &workspace).unwrap(), None);
+
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+        assert_eq!(
+            prepare_from_remote(&second, &fixture.locations(), remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("build/cache")).unwrap(),
+            "kept\n"
+        );
+        assert_eq!(drift(&second, &workspace).unwrap(), None);
+    }
+
+    #[test]
+    fn a_force_pushed_pr_moves_the_untouched_workspace_to_the_new_head() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+
+        fixture_git(&fixture.source, &["reset", "--hard", &fixture.pr.base_sha]);
+        fs::write(fixture.source.join("old(name).rs"), "rewritten history\n").unwrap();
+        let rewritten = fixture.push("Rewrite the PR");
+        assert_eq!(
+            prepare_from_remote(&rewritten, &fixture.locations(), remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("old(name).rs")).unwrap(),
+            "rewritten history\n"
+        );
+        assert!(!workspace.join("new name.rs").exists());
+        assert_eq!(drift(&rewritten, &workspace).unwrap(), None);
+    }
+
+    #[test]
+    fn an_edited_workspace_stays_put_when_the_pr_gets_new_commits() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
+
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+        let error = prepare_from_remote(&second, &fixture.locations(), remote).unwrap_err();
+        assert!(error.to_string().contains("local changes"));
+        assert_eq!(
+            ensure_exists_from_remote(&second, &fixture.locations(), remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "local review edit\n"
+        );
+        assert_eq!(
+            drift(&second, &workspace).unwrap(),
+            Some(Drift::LocalChanges)
+        );
+    }
+
+    #[test]
+    fn a_deleted_workspace_is_created_again() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::remove_dir_all(&workspace).unwrap();
+        assert_eq!(
+            prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap(),
+            workspace
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+    }
+
+    #[test]
+    fn checkouts_can_live_outside_the_directory_that_holds_their_repositories() {
+        let fixture = Fixture::new();
+        let checkouts = fixture.source.parent().unwrap().join("checkouts");
+        let locations = Locations {
+            root: fixture.root.clone(),
+            checkouts: Some(checkouts.clone()),
+        };
+        let workspace =
+            prepare_from_remote(&fixture.pr, &locations, fixture.source.as_os_str()).unwrap();
+        assert_eq!(
+            workspace,
+            checkouts
+                .canonicalize()
+                .unwrap()
+                .join("review-fixture-pr-42")
+        );
+        assert!(
+            fixture
+                .root
+                .join("repos/test-org/review-fixture/.jj")
+                .exists()
+        );
+        assert!(!fixture.root.join("workspaces").exists());
+    }
+
+    #[test]
+    fn checkouts_can_sit_next_to_a_repository() {
+        let fixture = Fixture::new();
+        let locations = Locations {
+            root: fixture.root.clone(),
+            checkouts: Some(fixture.source.join("..")),
+        };
+        let workspace =
+            prepare_from_remote(&fixture.pr, &locations, fixture.source.as_os_str()).unwrap();
+        assert_eq!(
+            workspace,
+            fixture
+                .source
+                .parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join("review-fixture-pr-42")
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.source.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+    }
+
+    #[test]
+    fn a_checkout_name_taken_by_another_repository_is_refused() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+
+        let namesake = PullRequest {
+            id: PrId {
+                repo: "other-org/review-fixture".into(),
+                number: 42,
+            },
+            ..fixture.pr.clone()
+        };
+        for result in [
+            prepare_from_remote(&namesake, &fixture.locations(), remote),
+            ensure_exists_from_remote(&namesake, &fixture.locations(), remote),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("test-org/review-fixture #42"), "{error}");
+        }
+        assert_eq!(drift(&fixture.pr, &workspace).unwrap(), None);
+
+        fs::remove_file(workspace.join(".jj/prpr-pin")).unwrap();
+        let error = prepare_from_remote(&fixture.pr, &fixture.locations(), remote)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was not created by prpr"), "{error}");
     }
 
     fn clone_at_base(fixture: &Fixture, name: &str) -> PathBuf {
@@ -760,8 +1095,12 @@ mod tests {
     fn rejects_a_pr_that_moved_before_checkout() {
         let mut fixture = Fixture::new();
         fixture.pr.head_sha = fixture.pr.base_sha.clone();
-        let error = prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str())
-            .unwrap_err();
+        let error = prepare_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("changed since"));
         assert!(!fixture.root.join("workspaces").exists());
     }
@@ -775,7 +1114,12 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.pr.id.repo = "../outside".into();
         assert!(
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).is_err()
+            prepare_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .is_err()
         );
         assert!(!fixture.root.exists());
     }
@@ -794,8 +1138,12 @@ mod tests {
     #[test]
     fn refuses_snapshot_symlinks_before_creating_outside_directories() {
         let fixture = Fixture::new();
-        let workspace =
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).unwrap();
+        let workspace = prepare_from_remote(
+            &fixture.pr,
+            &fixture.locations(),
+            fixture.source.as_os_str(),
+        )
+        .unwrap();
         let outside = tempfile::tempdir().unwrap();
         let file = ChangedFile {
             filename: "new name.rs".into(),
@@ -833,14 +1181,24 @@ mod tests {
         let repos = fixture.root.join("repos");
         std::os::unix::fs::symlink(outside.path(), &repos).unwrap();
         assert!(
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).is_err()
+            prepare_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .is_err()
         );
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         fs::remove_file(&repos).unwrap();
 
         std::os::unix::fs::symlink(outside.path(), fixture.root.join("workspaces")).unwrap();
         assert!(
-            prepare_from_remote(&fixture.pr, &fixture.root, fixture.source.as_os_str()).is_err()
+            prepare_from_remote(
+                &fixture.pr,
+                &fixture.locations(),
+                fixture.source.as_os_str()
+            )
+            .is_err()
         );
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }

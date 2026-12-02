@@ -215,11 +215,54 @@ pub struct DiffConfig {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    /// Directory for review checkouts, named `<repo>-pr-<number>`; a leading `~` is the home directory, and a relative path starts at the repository prpr was launched from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+}
+
+impl WorkspaceConfig {
+    pub fn validate(&self) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        ensure!(
+            !root.as_os_str().is_empty(),
+            "workspace.root cannot be empty"
+        );
+        ensure!(
+            root.starts_with("~") || !root.to_string_lossy().starts_with('~'),
+            "workspace.root can only use ~ for your own home directory, as ~/"
+        );
+        Ok(())
+    }
+
+    /// Resolves the checkout directory; a relative root needs the repository prpr was launched from and yields nothing without one.
+    pub fn checkouts(&self, home: &Path, repository: Option<&Path>) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        if let Ok(rest) = root.strip_prefix("~") {
+            Some(home.join(rest))
+        } else if root.is_absolute() {
+            Some(root.clone())
+        } else {
+            repository.map(|repository| repository.join(root))
+        }
+    }
+
+    fn is_unset(&self) -> bool {
+        self.root.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub ai: AiConfig,
     pub diff: DiffConfig,
     pub editor: EditorConfig,
     pub keybindings: crate::keybindings::Keybindings,
+    #[serde(skip_serializing_if = "WorkspaceConfig::is_unset")]
+    pub workspace: WorkspaceConfig,
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -253,6 +296,10 @@ pub fn load(path: &Path) -> Result<Settings> {
         .keybindings
         .validate()
         .with_context(|| format!("Invalid configuration {}", path.display()))?;
+    settings
+        .workspace
+        .validate()
+        .with_context(|| format!("Invalid configuration {}", path.display()))?;
     Ok(settings)
 }
 
@@ -260,6 +307,7 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
     settings.ai.validate()?;
     settings.editor.validate()?;
     settings.keybindings.validate()?;
+    settings.workspace.validate()?;
     // Renaming over a symlink would replace the link, so write where it points, as dotfiles setups expect.
     let resolved = fs::canonicalize(path).ok();
     let path = resolved.as_deref().unwrap_or(path);
@@ -282,6 +330,65 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_root_expands_the_home_directory() {
+        let home = Path::new("/home/reviewer");
+        let config = |text: &str| toml::from_str::<Settings>(text).unwrap().workspace;
+        assert_eq!(Settings::default().workspace.checkouts(home, None), None);
+        assert_eq!(
+            config("[workspace]\nroot = \"~/reviews\"\n").checkouts(home, None),
+            Some(PathBuf::from("/home/reviewer/reviews"))
+        );
+        assert_eq!(
+            config("[workspace]\nroot = \"/srv/reviews\"\n").checkouts(home, None),
+            Some(PathBuf::from("/srv/reviews"))
+        );
+    }
+
+    #[test]
+    fn relative_workspace_root_is_resolved_against_the_launch_repository() {
+        let home = Path::new("/home/reviewer");
+        let repository = Path::new("/work/alpdr/global-expert");
+        let beside = toml::from_str::<Settings>("[workspace]\nroot = \"..\"\n")
+            .unwrap()
+            .workspace;
+        assert_eq!(
+            beside.checkouts(home, Some(repository)),
+            Some(PathBuf::from("/work/alpdr/global-expert/.."))
+        );
+        assert_eq!(beside.checkouts(home, None), None);
+    }
+
+    #[test]
+    fn workspace_root_rejects_empty_paths_and_other_users_home_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for root in ["", "~other/reviews"] {
+            fs::write(&path, format!("[workspace]\nroot = \"{root}\"\n")).unwrap();
+            let error = load(&path).unwrap_err();
+            assert!(format!("{error:#}").contains("workspace.root"), "{root:?}");
+        }
+        for root in ["~/reviews", "/srv/reviews", "..", "../reviews"] {
+            fs::write(&path, format!("[workspace]\nroot = \"{root}\"\n")).unwrap();
+            load(&path).unwrap();
+        }
+        fs::write(&path, "[workspace]\nrot = \"~/reviews\"\n").unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn unset_workspace_root_is_not_written_to_the_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&path, &Settings::default()).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("workspace"));
+
+        let mut settings = Settings::default();
+        settings.workspace.root = Some("~/reviews".into());
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+    }
 
     #[test]
     fn editor_rules_pick_a_command_by_extension_and_fill_placeholders() {

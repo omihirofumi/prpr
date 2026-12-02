@@ -1847,12 +1847,25 @@ fn dispatch(
                 "Preparing a Jujutsu workspace at the reviewed revision...",
                 false,
             );
-            let root = app.root.join("workspaces");
+            let configured = match &app.settings.workspace.root {
+                None => None,
+                Some(_) => app.settings.workspace.checkouts(
+                    directories::BaseDirs::new()
+                        .context("Cannot find the home directory")?
+                        .home_dir(),
+                    app.checkout
+                        .as_ref()
+                        .filter(|(_, repo)| *repo == pr.id.repo)
+                        .map(|(root, _)| root.as_path()),
+                ),
+            };
+            let locations =
+                workspace_locations(&app.root, args.workspace_root.is_some(), configured);
             thread::spawn(move || {
                 let result = if matches!(then, app::AfterPrepare::Shell) {
-                    workspace::ensure_exists(&pr, &root)
+                    workspace::ensure_exists(&pr, &locations)
                 } else {
-                    workspace::prepare(&pr, &root)
+                    workspace::prepare(&pr, &locations)
                 };
                 let _ = sender.send(JobResult::Prepared { result, then });
             });
@@ -2017,6 +2030,18 @@ fn run_in_foreground(
     enter_screen()?;
     terminal.resize(terminal.size()?.into())?;
     status
+}
+
+/// `--workspace-root` moves every kind of review data, so it also overrides the configured checkout directory.
+fn workspace_locations(
+    data_root: &Path,
+    data_root_overridden: bool,
+    configured: Option<PathBuf>,
+) -> workspace::Locations {
+    workspace::Locations {
+        root: data_root.join("workspaces"),
+        checkouts: configured.filter(|_| !data_root_overridden),
+    }
 }
 
 fn shell_program(shell: Option<std::ffi::OsString>) -> PathBuf {
@@ -2340,6 +2365,33 @@ mod tests {
         );
         assert_eq!(app.chat.error.as_deref(), Some("kept"));
         assert!(!app.watch_loading);
+    }
+
+    #[test]
+    fn configured_checkout_directory_applies_unless_the_data_directory_is_overridden() {
+        let data = Path::new("/data");
+        let configured = Some(PathBuf::from("/home/reviewer/reviews"));
+        assert_eq!(
+            workspace_locations(data, false, configured.clone()),
+            workspace::Locations {
+                root: "/data/workspaces".into(),
+                checkouts: configured.clone(),
+            }
+        );
+        assert_eq!(
+            workspace_locations(data, true, configured),
+            workspace::Locations {
+                root: "/data/workspaces".into(),
+                checkouts: None,
+            }
+        );
+        assert_eq!(
+            workspace_locations(data, false, None),
+            workspace::Locations {
+                root: "/data/workspaces".into(),
+                checkouts: None,
+            }
+        );
     }
 
     #[test]
