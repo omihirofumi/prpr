@@ -434,7 +434,7 @@ Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the
 | `#` | Open a PR by number in the selected repository |
 | `o` | Open the selected PR or saved item |
 | `w` / `e` | Check out the PR in this repository / open source in your editor |
-| `S` | Open a shell in the review workspace; `exit` returns to the review |
+| `S` | Quit to a shell in the review workspace |
 | `c` / `D` | Compose comment / comments list starting at drafts |
 | `s` | Preview and submit review |
 | `u` | Recover a submission with an unknown result |
@@ -518,9 +518,9 @@ repository = "current"   # default: "isolated"
 
 A workspace is reused for as long as its pull request is reviewed. When the PR gets new commits, including a force push, an untouched workspace moves to the new head in place, so build output and other ignored files survive. A workspace whose directory was deleted is created again. Two repositories with the same name under different owners share a workspace name, so prpr refuses the second one for the same PR number until the first directory is removed. Workspaces made by earlier versions, named `pr-<number>-<sha>`, are left where they are and no longer used.
 
-Press `S` on Overview, AI Guide, or Diff to open a shell in the workspace for the PR head, so you can run tests or inspect additional files. The first press prepares the workspace; prpr then steps aside while the shell runs, and `exit` returns to the review where you left it. The shell is your `$SHELL`, or `/bin/sh` when that is unset. `S` uses the review workspace even inside a checkout of the PR's repository, so your own working copy stays as it is.
+Press `S` on Overview, AI Guide, or Diff to leave prpr for a shell in the workspace for the PR head, so you can run tests or inspect additional files there. prpr prepares the workspace when needed, quits, and hands the terminal to your `$SHELL`, or `/bin/sh` when that is unset. Drafts are saved as you write them, so starting prpr again picks the review up; `exit` in that shell returns to the directory prpr was started in. `S` uses the review workspace even inside a checkout of the PR's repository, so your own working copy stays as it is.
 
-When the pull request gets new commits while you are in that shell, run `prpr sync` there. It fetches the PR's latest commit, fork PRs included, and moves the workspace onto it; back in the review after `exit`, prpr reloads the diff for that commit. A workspace with local edits or commits of its own is left alone unless you ask with `prpr sync --rebase`, which carries them over to the latest commit and tells you when that leaves conflicts.
+When the pull request gets new commits, run `prpr sync` in the workspace. It fetches the PR's latest commit, fork PRs included, and moves the workspace onto it. A workspace with local edits or commits of its own is left alone unless you ask with `prpr sync --rebase`, which carries them over to the latest commit and tells you when that leaves conflicts.
 
 ```console
 $ prpr sync

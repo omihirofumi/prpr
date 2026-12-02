@@ -329,6 +329,25 @@ pub(crate) struct Runtime {
     ai_handle: Option<thread::JoinHandle<()>>,
     /// Provider reviews outlive PR reloads because they take minutes; quitting stops them.
     review_cancels: HashMap<String, Arc<AtomicBool>>,
+    /// Set when the user leaves for the workspace shell, which ends the review.
+    handoff: Option<ShellHandoff>,
+}
+
+/// The shell that takes over the terminal once prpr has quit.
+struct ShellHandoff {
+    workspace: PathBuf,
+    banner: String,
+}
+
+impl ShellHandoff {
+    /// Replaces prpr with the user's shell, so leaving that shell returns to where prpr was started.
+    fn enter(self) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        println!("{}", self.banner);
+        let shell = shell_program(std::env::var_os("SHELL"));
+        let error = Command::new(&shell).current_dir(&self.workspace).exec();
+        Err(error).with_context(|| format!("Cannot start {}", shell.display()))
+    }
 }
 
 impl Runtime {
@@ -411,12 +430,20 @@ impl Drop for TerminalGuard {
 }
 
 pub fn run() -> Result<()> {
+    match review()? {
+        Some(shell) => shell.enter(),
+        None => Ok(()),
+    }
+}
+
+/// Runs prpr until the user quits, and returns the shell to hand the terminal to when they left for one.
+fn review() -> Result<Option<ShellHandoff>> {
     let args = Args::parse();
     if let Some(Mode::Difftool { left, right, .. }) = &args.command {
         use std::{io::IsTerminal, os::unix::process::CommandExt};
         if tty().is_err() {
             print!("{}", local::plain_diff(left, right)?);
-            return Ok(());
+            return Ok(None);
         }
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             let error = Command::new(std::env::current_exe()?)
@@ -451,16 +478,16 @@ pub fn run() -> Result<()> {
             std::fs::write(&path, content)?;
             println!("Installed {}", path.display());
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Some(Mode::Sync { rebase }) = &args.command {
         let synced = workspace::sync(&std::env::current_dir()?, *rebase)?;
         println!("{}", sync_report(&synced));
-        return Ok(());
+        return Ok(None);
     }
     let root = data_root(&args)?;
     if let Some(Mode::Session(command)) = &args.command {
-        return session::run(command, &root);
+        return session::run(command, &root).map(|()| None);
     }
     let config_path = args
         .config
@@ -469,7 +496,7 @@ pub fn run() -> Result<()> {
         .unwrap_or_else(settings::default_path)?;
     if args.config_path {
         println!("{}", config_path.display());
-        return Ok(());
+        return Ok(None);
     }
     let mut settings = settings::load(&config_path)?;
     if let Some(provider) = args.agent {
@@ -481,7 +508,7 @@ pub fn run() -> Result<()> {
     settings.ai.validate()?;
     if args.print_keybindings {
         print!("{}", settings.keybindings.print()?);
-        return Ok(());
+        return Ok(None);
     }
     let repository_given = args.repo.is_some()
         || args
@@ -596,7 +623,7 @@ pub fn run() -> Result<()> {
             &mut runtime,
         )?;
     }
-    loop {
+    while runtime.handoff.is_none() {
         session.poll(&mut app);
         if let Some(watcher) = &watcher
             && app.review.is_some()
@@ -645,10 +672,7 @@ pub fn run() -> Result<()> {
                         app::AfterPrepare::Editor(target) => {
                             open_editor_action(&mut app, &mut terminal, *target)
                         }
-                        app::AfterPrepare::Shell => {
-                            app.requested =
-                                open_shell_action(&mut app, &mut terminal).map(Action::LoadPr);
-                        }
+                        app::AfterPrepare::Shell => open_shell_action(&mut app, &mut runtime),
                     }
                 }
                 JobResult::CheckedOut(Ok(summary)) => app.message(summary, false),
@@ -800,7 +824,7 @@ pub fn run() -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(runtime.handoff.take())
 }
 
 fn spawn_local(app: &mut App, sender: &mpsc::Sender<JobResult>, watched: bool) {
@@ -1683,9 +1707,7 @@ fn dispatch(
         return Ok(());
     }
     if matches!(action, Action::OpenShell) {
-        if let Some(id) = open_shell_action(app, terminal) {
-            return dispatch(Action::LoadPr(id), app, args, sender, terminal, runtime);
-        }
+        open_shell_action(app, runtime);
         return Ok(());
     }
     match action {
@@ -2078,7 +2100,7 @@ fn shell_program(shell: Option<std::ffi::OsString>) -> PathBuf {
 
 fn shell_banner(pr: &PullRequest, workspace: &Path, drift: Option<workspace::Drift>) -> String {
     let mut banner = format!(
-        "prpr: shell in {} ({} #{}). Type `exit` to return to the review, or `prpr sync` to move to the PR's latest commit.",
+        "prpr: shell in {} ({} #{}). prpr has quit; `exit` returns to where it was started, and `prpr sync` moves this workspace to the PR's latest commit.",
         workspace.display(),
         pr.id.repo,
         pr.id.number
@@ -2118,41 +2140,22 @@ fn sync_report(synced: &workspace::Synced) -> String {
     report
 }
 
-/// Returns the pull request to reload when the shell moved the workspace to another PR head.
-fn open_shell_action(app: &mut App, terminal: &mut Tui) -> Option<PrId> {
-    let result = (|| -> Result<Option<PrId>> {
+fn open_shell_action(app: &mut App, runtime: &mut Runtime) {
+    let result = (|| -> Result<ShellHandoff> {
         let review = app.review.as_ref().context("No review is open")?;
         let workspace = review
             .workspace
             .as_ref()
             .context("Prepare the review workspace first")?;
         let pr = &review.data.pr;
-        let banner = shell_banner(pr, workspace, workspace::drift(pr, workspace)?);
-        let shell = shell_program(std::env::var_os("SHELL"));
-        let mut command = Command::new(&shell);
-        command.current_dir(workspace);
-        let head = workspace::pinned_head(workspace)?;
-        // The exit status is that of the last command typed, so it says nothing about the shell.
-        run_in_foreground(
-            terminal,
-            &mut command,
-            &shell.display().to_string(),
-            Some(&banner),
-        )?;
-        Ok((workspace::pinned_head(workspace)? != head).then(|| pr.id.clone()))
+        Ok(ShellHandoff {
+            workspace: workspace.clone(),
+            banner: shell_banner(pr, workspace, workspace::drift(pr, workspace)?),
+        })
     })();
     match result {
-        Ok(moved) => {
-            app.message(
-                "Returned from the workspace shell. Review position preserved.",
-                false,
-            );
-            moved
-        }
-        Err(error) => {
-            app.message(format!("{error:#}"), true);
-            None
-        }
+        Ok(handoff) => runtime.handoff = Some(handoff),
+        Err(error) => app.message(format!("{error:#}"), true),
     }
 }
 
@@ -2472,7 +2475,8 @@ mod tests {
         let clean = shell_banner(&pr, path, None);
         assert!(clean.contains("/reviews/pr-42"));
         assert!(clean.contains("example/service #42"));
-        assert!(clean.contains("exit"));
+        assert!(clean.contains("prpr has quit"));
+        assert!(!clean.contains("return to the review"));
         assert!(clean.contains("`prpr sync`"));
         assert!(!clean.contains("warning"));
         assert!(

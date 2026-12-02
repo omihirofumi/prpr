@@ -238,7 +238,7 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
                 .disabled_if(app.busy, busy)
                 .disabled_if(app.demo, "Checkout is unavailable in the offline demo"),
                 Command::new(
-                    "Open a shell in the review workspace",
+                    "Quit to a shell in the review workspace",
                     "S",
                     'S',
                     "terminal cd directory run tests workspace",
@@ -314,7 +314,7 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
         );
         commands.push(
             Command::new(
-                "Open a shell in the review workspace",
+                "Quit to a shell in the review workspace",
                 "S",
                 'S',
                 "terminal cd directory run tests workspace",

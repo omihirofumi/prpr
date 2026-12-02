@@ -303,11 +303,6 @@ pub fn sync(directory: &Path, rebase: bool) -> Result<Synced> {
     sync_from_remote(directory, rebase, None)
 }
 
-/// The PR head the workspace was last positioned on.
-pub fn pinned_head(workspace: &Path) -> Result<Option<String>> {
-    Ok(pinned(workspace)?.map(|(_, head)| head))
-}
-
 fn sync_from_remote(directory: &Path, rebase: bool, remote: Option<&OsStr>) -> Result<Synced> {
     const OUTSIDE: &str =
         "This directory is not a prpr review workspace; open one with S on a pull request";
@@ -1183,7 +1178,7 @@ mod tests {
         );
         assert_eq!(drift(&second, &workspace).unwrap(), None);
         assert_eq!(
-            pinned_head(&workspace).unwrap(),
+            pinned(&workspace).unwrap().map(|(_, head)| head),
             Some(second.head_sha.clone())
         );
 

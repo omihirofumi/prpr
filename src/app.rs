@@ -1379,7 +1379,7 @@ pub enum Action {
         pr: PullRequest,
         then: AfterPrepare,
     },
-    /// Start a shell in the review workspace prepared for the open PR.
+    /// Quit and hand the terminal to a shell in the review workspace prepared for the open PR.
     OpenShell,
     /// Check the PR head out in the repository prpr was launched from.
     CheckoutHere {
