@@ -52,6 +52,14 @@ enum Mode {
     },
     /// Inspect and annotate a running review without opening another TUI
     Session(session::Args),
+    /// Move the review workspace you are in to its pull request's latest commit
+    Sync {
+        #[arg(
+            long,
+            help = "Carry local changes and commits over to the latest commit"
+        )]
+        rebase: bool,
+    },
     /// Install the live review skill for Codex, Claude, and Agy
     Skill {
         #[command(subcommand)]
@@ -445,6 +453,11 @@ pub fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(Mode::Sync { rebase }) = &args.command {
+        let synced = workspace::sync(&std::env::current_dir()?, *rebase)?;
+        println!("{}", sync_report(&synced));
+        return Ok(());
+    }
     let root = data_root(&args)?;
     if let Some(Mode::Session(command)) = &args.command {
         return session::run(command, &root);
@@ -632,7 +645,10 @@ pub fn run() -> Result<()> {
                         app::AfterPrepare::Editor(target) => {
                             open_editor_action(&mut app, &mut terminal, *target)
                         }
-                        app::AfterPrepare::Shell => open_shell_action(&mut app, &mut terminal),
+                        app::AfterPrepare::Shell => {
+                            app.requested =
+                                open_shell_action(&mut app, &mut terminal).map(Action::LoadPr);
+                        }
                     }
                 }
                 JobResult::CheckedOut(Ok(summary)) => app.message(summary, false),
@@ -1667,7 +1683,9 @@ fn dispatch(
         return Ok(());
     }
     if matches!(action, Action::OpenShell) {
-        open_shell_action(app, terminal);
+        if let Some(id) = open_shell_action(app, terminal) {
+            return dispatch(Action::LoadPr(id), app, args, sender, terminal, runtime);
+        }
         return Ok(());
     }
     match action {
@@ -2052,7 +2070,7 @@ fn shell_program(shell: Option<std::ffi::OsString>) -> PathBuf {
 
 fn shell_banner(pr: &PullRequest, workspace: &Path, drift: Option<workspace::Drift>) -> String {
     let mut banner = format!(
-        "prpr: shell in {} ({} #{}). Type `exit` to return to the review.",
+        "prpr: shell in {} ({} #{}). Type `exit` to return to the review, or `prpr sync` to move to the PR's latest commit.",
         workspace.display(),
         pr.id.repo,
         pr.id.number
@@ -2069,8 +2087,32 @@ fn shell_banner(pr: &PullRequest, workspace: &Path, drift: Option<workspace::Dri
     banner
 }
 
-fn open_shell_action(app: &mut App, terminal: &mut Tui) {
-    let result = (|| -> Result<()> {
+fn sync_report(synced: &workspace::Synced) -> String {
+    let short = |sha: &str| sha.chars().take(8).collect::<String>();
+    let mut report = format!("prpr: {}\n  ", synced.label);
+    if synced.from == synced.to {
+        report.push_str(&format!(
+            "already at {}, the PR's latest commit",
+            short(&synced.to)
+        ));
+    } else {
+        report.push_str(&format!(
+            "{} -> {} ({} new commit{})",
+            short(&synced.from),
+            short(&synced.to),
+            synced.new_commits,
+            if synced.new_commits == 1 { "" } else { "s" }
+        ));
+    }
+    if synced.conflicted {
+        report.push_str("\nprpr: warning: the rebase left conflicts; `jj status` lists them.");
+    }
+    report
+}
+
+/// Returns the pull request to reload when the shell moved the workspace to another PR head.
+fn open_shell_action(app: &mut App, terminal: &mut Tui) -> Option<PrId> {
+    let result = (|| -> Result<Option<PrId>> {
         let review = app.review.as_ref().context("No review is open")?;
         let workspace = review
             .workspace
@@ -2081,6 +2123,7 @@ fn open_shell_action(app: &mut App, terminal: &mut Tui) {
         let shell = shell_program(std::env::var_os("SHELL"));
         let mut command = Command::new(&shell);
         command.current_dir(workspace);
+        let head = workspace::pinned_head(workspace)?;
         // The exit status is that of the last command typed, so it says nothing about the shell.
         run_in_foreground(
             terminal,
@@ -2088,14 +2131,20 @@ fn open_shell_action(app: &mut App, terminal: &mut Tui) {
             &shell.display().to_string(),
             Some(&banner),
         )?;
-        Ok(())
+        Ok((workspace::pinned_head(workspace)? != head).then(|| pr.id.clone()))
     })();
     match result {
-        Ok(()) => app.message(
-            "Returned from the workspace shell. Review position preserved.",
-            false,
-        ),
-        Err(error) => app.message(format!("{error:#}"), true),
+        Ok(moved) => {
+            app.message(
+                "Returned from the workspace shell. Review position preserved.",
+                false,
+            );
+            moved
+        }
+        Err(error) => {
+            app.message(format!("{error:#}"), true);
+            None
+        }
     }
 }
 
@@ -2412,6 +2461,7 @@ mod tests {
         assert!(clean.contains("/reviews/pr-42"));
         assert!(clean.contains("example/service #42"));
         assert!(clean.contains("exit"));
+        assert!(clean.contains("`prpr sync`"));
         assert!(!clean.contains("warning"));
         assert!(
             shell_banner(&pr, path, Some(workspace::Drift::LocalChanges))
@@ -2420,6 +2470,43 @@ mod tests {
         assert!(
             shell_banner(&pr, path, Some(workspace::Drift::Revision))
                 .contains("warning: this workspace is on a different revision")
+        );
+    }
+
+    #[test]
+    fn sync_report_says_what_moved() {
+        let synced = workspace::Synced {
+            label: "example/service #42".into(),
+            from: "a".repeat(40),
+            to: "b".repeat(40),
+            new_commits: 3,
+            conflicted: false,
+        };
+        assert_eq!(
+            sync_report(&synced),
+            "prpr: example/service #42\n  aaaaaaaa -> bbbbbbbb (3 new commits)"
+        );
+        assert!(
+            sync_report(&workspace::Synced {
+                new_commits: 1,
+                ..synced.clone()
+            })
+            .ends_with("(1 new commit)")
+        );
+        assert_eq!(
+            sync_report(&workspace::Synced {
+                from: synced.to.clone(),
+                new_commits: 0,
+                ..synced.clone()
+            }),
+            "prpr: example/service #42\n  already at bbbbbbbb, the PR's latest commit"
+        );
+        assert!(
+            sync_report(&workspace::Synced {
+                conflicted: true,
+                ..synced
+            })
+            .ends_with("\nprpr: warning: the rebase left conflicts; `jj status` lists them.")
         );
     }
 

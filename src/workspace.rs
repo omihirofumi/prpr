@@ -92,18 +92,8 @@ fn ensure_exists_from_remote(
         .args(["git", "remote", operation, "origin"])
         .arg(remote))?;
     let git_dir = git_dir(&store)?;
-    let reference = format!("refs/heads/prpr-{}", pr.id.number);
-    let refspec = format!("+refs/pull/{}/head:{reference}", pr.id.number);
-    let mut fetch = git(&git_dir);
-    fetch
-        .args(["fetch", "--quiet", "--no-tags"])
-        .arg(remote)
-        .arg(refspec);
-    run(&mut fetch)
-        .context("Cannot fetch the pull request; check gh authentication and repository access")?;
-    let fetched = run(git(&git_dir).args(["rev-parse", &reference]))?;
     ensure!(
-        fetched.trim() == pr.head_sha,
+        fetch_head(&git_dir, remote, pr.id.number)? == pr.head_sha,
         "The pull request changed since it was loaded; refresh before checking out"
     );
     if output(git(&git_dir).args(["cat-file", "-e", &format!("{}^{{commit}}", pr.base_sha)]))
@@ -115,13 +105,7 @@ fn ensure_exists_from_remote(
             .arg(&pr.base_sha))
         .context("Cannot fetch the diff's base revision")?;
     }
-    // A force push leaves the old head unreachable, and abandoning it would rebase a workspace still checked out on it.
-    run(jj(Some(&store)).args([
-        "--config",
-        "git.abandon-unreachable-commits=false",
-        "git",
-        "import",
-    ]))?;
+    import(&store)?;
 
     let (base, relative) = match &locations.checkouts {
         Some(directory) => {
@@ -172,11 +156,38 @@ fn pin_label(pr: &PullRequest) -> String {
 
 /// Records which pull request a workspace belongs to and the head it was positioned on, so a later run can tell its own untouched workspace from another repository's or one the user moved.
 fn pin(pr: &PullRequest, workspace: &Path) -> Result<()> {
+    write_pin(workspace, &pin_label(pr), &pr.head_sha)
+}
+
+fn write_pin(workspace: &Path, label: &str, head: &str) -> Result<()> {
     reject_symlinks(workspace, Path::new(PIN))?;
-    fs::write(
-        workspace.join(PIN),
-        format!("{} {}", pin_label(pr), pr.head_sha),
-    )?;
+    fs::write(workspace.join(PIN), format!("{label} {head}"))?;
+    Ok(())
+}
+
+/// Fetches the pull request's current head into the repository and returns its commit.
+fn fetch_head(git_dir: &Path, remote: &OsStr, number: u64) -> Result<String> {
+    let reference = format!("refs/heads/prpr-{number}");
+    let mut fetch = git(git_dir);
+    fetch
+        .args(["fetch", "--quiet", "--no-tags"])
+        .arg(remote)
+        .arg(format!("+refs/pull/{number}/head:{reference}"));
+    run(&mut fetch)
+        .context("Cannot fetch the pull request; check gh authentication and repository access")?;
+    Ok(run(git(git_dir).args(["rev-parse", &reference]))?
+        .trim()
+        .to_owned())
+}
+
+fn import(repository: &Path) -> Result<()> {
+    // A force push leaves the old head unreachable, and abandoning it would rebase a workspace still checked out on it.
+    run(jj(Some(repository)).args([
+        "--config",
+        "git.abandon-unreachable-commits=false",
+        "git",
+        "import",
+    ]))?;
     Ok(())
 }
 
@@ -191,6 +202,104 @@ fn pinned(workspace: &Path) -> Result<Option<(String, String)>> {
         .trim()
         .rsplit_once(' ')
         .map(|(label, head)| (label.to_owned(), head.to_owned())))
+}
+
+/// What `sync` did to a review workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Synced {
+    /// The pull request the workspace belongs to, as `owner/repo #number`.
+    pub label: String,
+    /// The PR head the workspace was on before.
+    pub from: String,
+    /// The PR's current head.
+    pub to: String,
+    pub new_commits: usize,
+    /// The rebase left conflicts for the user to resolve.
+    pub conflicted: bool,
+}
+
+/// Moves the review workspace containing `directory` onto its pull request's current head.
+pub fn sync(directory: &Path, rebase: bool) -> Result<Synced> {
+    sync_from_remote(directory, rebase, None)
+}
+
+/// The PR head the workspace was last positioned on.
+pub fn pinned_head(workspace: &Path) -> Result<Option<String>> {
+    Ok(pinned(workspace)?.map(|(_, head)| head))
+}
+
+fn sync_from_remote(directory: &Path, rebase: bool, remote: Option<&OsStr>) -> Result<Synced> {
+    const OUTSIDE: &str =
+        "This directory is not a prpr review workspace; open one with S on a pull request";
+    let workspace = PathBuf::from(
+        run(jj(Some(directory)).args(["workspace", "root"]))
+            .context(OUTSIDE)?
+            .trim(),
+    );
+    reject_unsafe_workspace(&workspace)?;
+    let Some((label, from)) = pinned(&workspace)? else {
+        bail!(OUTSIDE);
+    };
+    let (repository, number) = label
+        .rsplit_once(" #")
+        .and_then(|(repository, number)| Some((repository, number.parse::<u64>().ok()?)))
+        .context("Cannot read which pull request this review workspace belongs to")?;
+    validate_repository(repository)?;
+    let github = OsString::from(format!("https://github.com/{repository}"));
+    let to = fetch_head(&git_dir(&workspace)?, remote.unwrap_or(&github), number)?;
+    import(&workspace)?;
+
+    let parent = working_copy_parent(&workspace)?;
+    let mut conflicted = false;
+    if parent != to {
+        if from == parent && !has_local_changes(&workspace)? {
+            run(jj(Some(&workspace)).args(["new", &to]))?;
+        } else if rebase {
+            ensure!(
+                !revisions(&workspace, &format!("{from} & ::@"))?.is_empty(),
+                "This workspace no longer builds on the commit prpr checked out; move it with jj"
+            );
+            run(jj(Some(&workspace)).args([
+                "rebase",
+                "-s",
+                &format!("roots({from}..@)"),
+                "-d",
+                &to,
+            ]))?;
+            conflicted = !revisions(&workspace, &format!("({to}..@) & conflicts()"))?.is_empty();
+        } else if from == parent {
+            bail!(
+                "This workspace has local changes; run `prpr sync --rebase` to keep them on the new head"
+            );
+        } else {
+            bail!(
+                "This workspace was moved off the commit prpr checked out; run `prpr sync --rebase` to carry its commits to the new head"
+            );
+        }
+    }
+    write_pin(&workspace, &label, &to)?;
+    let new_commits = revisions(&workspace, &format!("{from}..{to}"))?.len();
+    Ok(Synced {
+        label,
+        from,
+        to,
+        new_commits,
+        conflicted,
+    })
+}
+
+fn revisions(workspace: &Path, revset: &str) -> Result<Vec<String>> {
+    Ok(run(jj(Some(workspace)).args([
+        "log",
+        "--no-graph",
+        "-r",
+        revset,
+        "-T",
+        "commit_id ++ \"\\n\"",
+    ]))?
+    .lines()
+    .map(str::to_owned)
+    .collect())
 }
 
 /// Moves a workspace that is still where it was last positioned, without local changes, onto the PR's current head.
@@ -400,7 +509,19 @@ fn has_local_changes(workspace: &Path) -> Result<bool> {
 }
 
 fn validate_pr(pr: &PullRequest) -> Result<()> {
-    let parts = pr.id.repo.split('/').collect::<Vec<_>>();
+    validate_repository(&pr.id.repo)?;
+    ensure!(pr.id.number > 0, "Pull request numbers must be positive");
+    for sha in [&pr.head_sha, &pr.base_sha] {
+        ensure!(
+            (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Expected a full commit SHA"
+        );
+    }
+    Ok(())
+}
+
+fn validate_repository(repository: &str) -> Result<()> {
+    let parts = repository.split('/').collect::<Vec<_>>();
     ensure!(
         parts.len() == 2
             && parts.iter().all(|part| {
@@ -413,13 +534,6 @@ fn validate_pr(pr: &PullRequest) -> Result<()> {
             }),
         "Expected a repository in OWNER/REPO form"
     );
-    ensure!(pr.id.number > 0, "Pull request numbers must be positive");
-    for sha in [&pr.head_sha, &pr.base_sha] {
-        ensure!(
-            (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Expected a full commit SHA"
-        );
-    }
     Ok(())
 }
 
@@ -932,6 +1046,145 @@ mod tests {
             fs::read_to_string(workspace.join("new name.rs")).unwrap(),
             "reviewed source\n"
         );
+    }
+
+    #[test]
+    fn sync_moves_an_untouched_workspace_to_the_new_pr_head() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+
+        let synced = sync_from_remote(&workspace.join("nested"), false, Some(remote)).unwrap();
+        assert_eq!(
+            synced,
+            Synced {
+                label: "test-org/review-fixture #42".into(),
+                from: fixture.pr.head_sha.clone(),
+                to: second.head_sha.clone(),
+                new_commits: 1,
+                conflicted: false,
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+        assert_eq!(drift(&second, &workspace).unwrap(), None);
+        assert_eq!(
+            pinned_head(&workspace).unwrap(),
+            Some(second.head_sha.clone())
+        );
+
+        let again = sync_from_remote(&workspace, false, Some(remote)).unwrap();
+        assert_eq!((again.from, again.new_commits), (second.head_sha, 0));
+    }
+
+    #[test]
+    fn sync_follows_a_force_push() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fixture_git(&fixture.source, &["reset", "--hard", &fixture.pr.base_sha]);
+        fs::write(fixture.source.join("old(name).rs"), "rewritten history\n").unwrap();
+        let rewritten = fixture.push("Rewrite the PR");
+
+        let synced = sync_from_remote(&workspace, false, Some(remote)).unwrap();
+        assert_eq!(synced.to, rewritten.head_sha);
+        assert_eq!(
+            fs::read_to_string(workspace.join("old(name).rs")).unwrap(),
+            "rewritten history\n"
+        );
+        assert!(!workspace.join("new name.rs").exists());
+        assert_eq!(drift(&rewritten, &workspace).unwrap(), None);
+    }
+
+    #[test]
+    fn sync_keeps_local_edits_only_when_asked_to_rebase() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::write(workspace.join("nested/base.rs"), "local review edit\n").unwrap();
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        let second = fixture.push("Push again");
+
+        let error = sync_from_remote(&workspace, false, Some(remote)).unwrap_err();
+        assert!(error.to_string().contains("local changes"), "{error}");
+        assert!(error.to_string().contains("prpr sync --rebase"), "{error}");
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+
+        let synced = sync_from_remote(&workspace, true, Some(remote)).unwrap();
+        assert!(!synced.conflicted);
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("nested/base.rs")).unwrap(),
+            "local review edit\n"
+        );
+        assert_eq!(working_copy_parent(&workspace).unwrap(), second.head_sha);
+    }
+
+    #[test]
+    fn sync_reports_conflicts_left_by_a_rebase() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::write(workspace.join("new name.rs"), "local review edit\n").unwrap();
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        fixture.push("Push again");
+
+        assert!(
+            sync_from_remote(&workspace, true, Some(remote))
+                .unwrap()
+                .conflicted
+        );
+    }
+
+    #[test]
+    fn sync_carries_commits_stacked_in_the_workspace_only_when_asked_to_rebase() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let workspace = prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        fs::write(workspace.join("nested/base.rs"), "stacked commit\n").unwrap();
+        run(jj(Some(&workspace)).arg("new")).unwrap();
+        fs::write(fixture.source.join("new name.rs"), "second push\n").unwrap();
+        fixture.push("Push again");
+
+        let error = sync_from_remote(&workspace, false, Some(remote)).unwrap_err();
+        assert!(error.to_string().contains("prpr sync --rebase"), "{error}");
+
+        sync_from_remote(&workspace, true, Some(remote)).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "second push\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("nested/base.rs")).unwrap(),
+            "stacked commit\n"
+        );
+    }
+
+    #[test]
+    fn sync_is_refused_outside_a_review_workspace() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap();
+        for directory in [
+            fixture.source.clone(),
+            fixture.root.join("repos/test-org/review-fixture"),
+        ] {
+            let error = sync_from_remote(&directory, false, Some(remote)).unwrap_err();
+            assert!(
+                error.to_string().contains("not a prpr review workspace"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

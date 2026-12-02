@@ -506,6 +506,14 @@ A workspace is reused for as long as its pull request is reviewed. When the PR g
 
 Press `S` on Overview, AI Guide, or Diff to open a shell in the workspace for the PR head, so you can run tests or inspect additional files. The first press prepares the workspace; prpr then steps aside while the shell runs, and `exit` returns to the review where you left it. The shell is your `$SHELL`, or `/bin/sh` when that is unset. `S` uses the isolated workspace even inside a checkout of the PR's repository.
 
+When the pull request gets new commits while you are in that shell, run `prpr sync` there. It fetches the PR's latest commit, fork PRs included, and moves the workspace onto it; back in the review after `exit`, prpr reloads the diff for that commit. A workspace with local edits or commits of its own is left alone unless you ask with `prpr sync --rebase`, which carries them over to the latest commit and tells you when that leaves conflicts.
+
+```console
+$ prpr sync
+prpr: alpdr/global-expert #2066
+  9105efc3 -> 4be1a0d2 (3 new commits)
+```
+
 The workspace path appears after checkout. If that workspace has local edits or has moved to another revision, it is not moved to a new head; `w` and `gf` refuse to use it and report the preserved path. `S` still opens it, with a warning, so you can save or move those changes.
 
 Drafts are written atomically and scoped to the repository, PR number, head SHA, and diff-base SHA. They survive restarts. Refreshing to a different revision leaves previous drafts on disk and starts a separate set; it does not move comments to potentially unrelated lines.
