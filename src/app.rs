@@ -1405,6 +1405,10 @@ pub struct App {
     pub ai_reviews: HashMap<String, AiReviewStatus>,
     /// Action requested outside the key loop, such as an agent asking to reload.
     pub requested: Option<Action>,
+    /// A pull request's overview is being loaded.
+    pub opening_pr: bool,
+    /// `S` was pressed while the pull request was still opening, so the shell follows once it has.
+    pub shell_requested: bool,
     /// Local checkout root and the GitHub repository it belongs to.
     pub checkout: Option<(PathBuf, String)>,
     pub file_sidebar: bool,
@@ -1465,6 +1469,8 @@ impl App {
             split_shown: std::cell::Cell::new(false),
             ai_reviews: HashMap::new(),
             requested: None,
+            opening_pr: false,
+            shell_requested: false,
             checkout: None,
             file_sidebar: true,
             local_spec: None,
@@ -1545,6 +1551,13 @@ impl App {
             "Overview ready. The diff is loading in the background.",
             false,
         );
+        self.opening_pr = false;
+        if std::mem::take(&mut self.shell_requested)
+            && let Ok(action) = self.open_shell()
+            && !matches!(action, Action::None)
+        {
+            self.requested = Some(action);
+        }
     }
 
     pub fn accept_diff(&mut self, data: ReviewData) -> Result<()> {
@@ -1578,6 +1591,8 @@ impl App {
             );
         }
         self.open_on_diff = false;
+        self.opening_pr = false;
+        self.shell_requested = false;
         self.chat = Chat::default();
         self.review = None;
         self.review_threads = ReviewThreads::default();
@@ -2081,6 +2096,22 @@ impl App {
             self.goto_pending = false;
             return Ok(Action::None);
         }
+        // No review view is on screen while a pull request opens, so its shell key would otherwise be dropped.
+        if self.opening_pr
+            && self.overview.is_none()
+            && self.pending_keys.is_empty()
+            && self
+                .settings
+                .keybindings
+                .single_matches("workspace_shell", key)
+        {
+            self.shell_requested = true;
+            self.message(
+                "The workspace shell opens once the pull request has loaded",
+                false,
+            );
+            return Ok(Action::None);
+        }
         let had_prefix = !self.pending_keys.is_empty();
         self.pending_keys.push(Stroke::from_event(key));
         match self
@@ -2309,17 +2340,13 @@ impl App {
             }
             return self.open_selected(true);
         }
-        if self.overview.is_some()
-            && self.tab != PageTab::Diff
-            && key.code == KeyCode::Char('S')
+        if key.code == KeyCode::Char('S')
             && !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.overview.is_some()
+            && (self.tab != PageTab::Diff || self.review.is_none())
         {
-            if self.review.is_none() {
-                self.message("Wait for the diff to load before opening a shell", true);
-                return Ok(Action::None);
-            }
             return self.open_shell();
         }
         if self.overview.is_some() && self.tab != PageTab::Diff {
@@ -2732,12 +2759,9 @@ impl App {
     }
 
     fn open_shell(&mut self) -> Result<Action> {
-        if self.busy {
+        if self.busy || (self.review.is_none() && self.overview.is_none()) {
             return Ok(Action::None);
         }
-        let Some(review) = &self.review else {
-            return Ok(Action::None);
-        };
         if self.demo {
             self.message(
                 "Demo is offline. Workspace and editor actions require a real PR.",
@@ -2745,18 +2769,26 @@ impl App {
             );
             return Ok(Action::None);
         }
-        if review.data.source.is_local() {
-            self.message(
-                "A workspace shell needs a GitHub PR; a local review already uses your working copy",
-                true,
-            );
-            return Ok(Action::None);
-        }
-        if review.workspace.is_some() {
-            return Ok(Action::OpenShell);
-        }
+        let pr = match (&self.review, &self.overview) {
+            (Some(review), _) => {
+                if review.data.source.is_local() {
+                    self.message(
+                        "A workspace shell needs a GitHub PR; a local review already uses your working copy",
+                        true,
+                    );
+                    return Ok(Action::None);
+                }
+                if review.workspace.is_some() {
+                    return Ok(Action::OpenShell);
+                }
+                review.data.pr.clone()
+            }
+            // The workspace needs only the PR head, which the overview already has, so the diff is not waited for.
+            (None, Some(overview)) => overview.metadata.pull_request(),
+            (None, None) => return Ok(Action::None),
+        };
         Ok(Action::Prepare {
-            pr: review.data.pr.clone(),
+            pr,
             then: AfterPrepare::Shell,
         })
     }
@@ -4427,12 +4459,8 @@ mod tests {
         assert!(matches!(app.key(key('S')).unwrap(), Action::None));
     }
 
-    #[test]
-    fn shell_key_works_from_the_overview_once_the_diff_has_loaded() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(dir.path().into(), false);
-        let data = demo_data();
-        app.opened(prpr::model::PrOverview {
+    fn overview_of(data: &ReviewData) -> prpr::model::PrOverview {
+        prpr::model::PrOverview {
             id: data.pr.id.clone(),
             title: data.pr.title.clone(),
             body: data.pr.body.clone(),
@@ -4445,9 +4473,28 @@ mod tests {
             changed_files: 2,
             additions: 11,
             deletions: 2,
-        });
-        assert!(matches!(app.key(key('S')).unwrap(), Action::None));
-        assert!(app.error);
+        }
+    }
+
+    #[test]
+    fn shell_key_works_from_the_overview_before_and_after_the_diff_has_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), false);
+        let data = demo_data();
+        app.opened(overview_of(&data));
+        app.diff_loading = true;
+        match app.key(key('S')).unwrap() {
+            Action::Prepare {
+                pr,
+                then: AfterPrepare::Shell,
+            } => {
+                assert_eq!(pr.id, data.pr.id);
+                assert_eq!(pr.head_sha, data.pr.head_sha);
+            }
+            _ => panic!("S on a loaded overview prepares the workspace shell"),
+        }
+        assert!(!app.error);
+
         app.accept_diff(data).unwrap();
         assert!(matches!(app.tab, PageTab::Overview));
         assert!(matches!(
@@ -4457,6 +4504,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn shell_key_pressed_while_a_pull_request_opens_runs_once_it_has_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), false);
+        let data = demo_data();
+        app.busy = true;
+        assert!(matches!(app.key(key('S')).unwrap(), Action::None));
+        assert!(!app.shell_requested, "Nothing is opening yet");
+
+        app.opening_pr = true;
+        assert!(matches!(app.key(key('S')).unwrap(), Action::None));
+        assert!(app.status.contains("once the pull request has loaded"));
+        assert!(app.requested.is_none());
+
+        app.busy = false;
+        app.opened(overview_of(&data));
+        assert!(matches!(
+            app.requested.take(),
+            Some(Action::Prepare {
+                then: AfterPrepare::Shell,
+                ..
+            })
+        ));
+        assert!(!app.shell_requested && !app.opening_pr);
+
+        app.opened(overview_of(&data));
+        assert!(app.requested.is_none(), "The request is used once");
     }
 
     #[test]

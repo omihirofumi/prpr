@@ -240,6 +240,7 @@ pub(crate) enum JobResult {
     },
     Activity(Result<String>),
     Prepared {
+        pr: Box<PullRequest>,
         result: Result<PathBuf>,
         then: app::AfterPrepare,
     },
@@ -660,19 +661,23 @@ fn review() -> Result<Option<ShellHandoff>> {
                     app.dialog = Some(app::Dialog::Activity { text, scroll: 0 })
                 }
                 JobResult::Prepared {
+                    pr,
                     result: Ok(path),
                     then,
                 } => {
-                    if let Some(review) = &mut app.review {
+                    app.message(format!("Review workspace: {}", path.display()), false);
+                    // A workspace prepared for the shell may have drifted or lack the diff base, so the editor prepares its own.
+                    if !matches!(then, app::AfterPrepare::Shell)
+                        && let Some(review) = &mut app.review
+                    {
                         review.workspace = Some(path.clone());
                     }
-                    app.message(format!("Review workspace: {}", path.display()), false);
                     match then {
                         app::AfterPrepare::Nothing => {}
                         app::AfterPrepare::Editor(target) => {
                             open_editor_action(&mut app, &mut terminal, *target)
                         }
-                        app::AfterPrepare::Shell => open_shell_action(&mut app, &mut runtime),
+                        app::AfterPrepare::Shell => hand_off(&mut app, &mut runtime, &pr, &path),
                     }
                 }
                 JobResult::CheckedOut(Ok(summary)) => app.message(summary, false),
@@ -1100,7 +1105,11 @@ pub(crate) fn apply_background(
                         });
                     });
                 }
-                Err(error) => app.message(format!("{error:#}"), true),
+                Err(error) => {
+                    app.opening_pr = false;
+                    app.shell_requested = false;
+                    app.message(format!("{error:#}"), true);
+                }
             }
         }
         JobResult::Diff { generation, result } => {
@@ -1842,6 +1851,8 @@ fn dispatch(
             runtime.sync(app.generation);
             app.overview = None;
             app.review = None;
+            app.opening_pr = true;
+            app.shell_requested = false;
             app.diff_loading = false;
             app.diff_error = None;
             app.comments_loading = false;
@@ -1913,7 +1924,11 @@ fn dispatch(
                 } else {
                     workspace::prepare(&pr, &locations)
                 };
-                let _ = sender.send(JobResult::Prepared { result, then });
+                let _ = sender.send(JobResult::Prepared {
+                    pr: Box::new(pr),
+                    result,
+                    then,
+                });
             });
         }
         Action::PostComment { id, body } => {
@@ -2141,20 +2156,27 @@ fn sync_report(synced: &workspace::Synced) -> String {
 }
 
 fn open_shell_action(app: &mut App, runtime: &mut Runtime) {
-    let result = (|| -> Result<ShellHandoff> {
-        let review = app.review.as_ref().context("No review is open")?;
-        let workspace = review
+    let prepared = app.review.as_ref().and_then(|review| {
+        review
             .workspace
-            .as_ref()
-            .context("Prepare the review workspace first")?;
-        let pr = &review.data.pr;
-        Ok(ShellHandoff {
-            workspace: workspace.clone(),
-            banner: shell_banner(pr, workspace, workspace::drift(pr, workspace)?),
-        })
-    })();
-    match result {
-        Ok(handoff) => runtime.handoff = Some(handoff),
+            .clone()
+            .map(|workspace| (review.data.pr.clone(), workspace))
+    });
+    match prepared {
+        Some((pr, workspace)) => hand_off(app, runtime, &pr, &workspace),
+        None => app.message("Prepare the review workspace first", true),
+    }
+}
+
+/// Ends the review in favour of a shell in the workspace.
+fn hand_off(app: &mut App, runtime: &mut Runtime, pr: &PullRequest, workspace: &Path) {
+    match workspace::drift(pr, workspace) {
+        Ok(drift) => {
+            runtime.handoff = Some(ShellHandoff {
+                workspace: workspace.to_path_buf(),
+                banner: shell_banner(pr, workspace, drift),
+            });
+        }
         Err(error) => app.message(format!("{error:#}"), true),
     }
 }

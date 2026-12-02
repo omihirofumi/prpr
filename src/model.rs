@@ -58,6 +58,22 @@ pub struct PrOverview {
     pub deletions: u64,
 }
 
+impl PrOverview {
+    /// The pull request as the overview knows it; `base_sha` is the base branch's tip, because the diff base is only known once the diff has loaded.
+    pub fn pull_request(&self) -> PullRequest {
+        PullRequest {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            body: self.body.clone(),
+            url: self.url.clone(),
+            author: self.author.clone(),
+            head_sha: self.head_sha.clone(),
+            base_sha: self.base_tip_sha.clone(),
+            draft: self.draft,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChangedFile {
     pub filename: String,

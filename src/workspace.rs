@@ -51,6 +51,17 @@ fn github_remote(pr: &PullRequest) -> OsString {
 
 fn prepare_from_remote(pr: &PullRequest, locations: &Locations, remote: &OsStr) -> Result<PathBuf> {
     let workspace = ensure_exists_from_remote(pr, locations, remote)?;
+    let git_dir = git_dir(&workspace)?;
+    // Only the editor reads the diff base, so a workspace opened for its files alone goes without it.
+    if output(git(&git_dir).args(["cat-file", "-e", &format!("{}^{{commit}}", pr.base_sha)]))
+        .is_err()
+    {
+        run(git(&git_dir)
+            .args(["fetch", "--quiet", "--no-tags"])
+            .arg(remote)
+            .arg(&pr.base_sha))
+        .context("Cannot fetch the diff's base revision")?;
+    }
     validate_workspace(pr, &workspace)?;
     Ok(workspace)
 }
@@ -201,21 +212,12 @@ fn release_name(repository: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetches the PR head the review was loaded at, and the diff base when it is missing.
+/// Fetches the PR head and refuses one that moved since the review was loaded.
 fn fetch_reviewed(pr: &PullRequest, git_dir: &Path, remote: &OsStr, reference: &str) -> Result<()> {
     ensure!(
         fetch_head(git_dir, remote, pr.id.number, reference)? == pr.head_sha,
         "The pull request changed since it was loaded; refresh before checking out"
     );
-    if output(git(git_dir).args(["cat-file", "-e", &format!("{}^{{commit}}", pr.base_sha)]))
-        .is_err()
-    {
-        run(git(git_dir)
-            .args(["fetch", "--quiet", "--no-tags"])
-            .arg(remote)
-            .arg(&pr.base_sha))
-        .context("Cannot fetch the diff's base revision")?;
-    }
     Ok(())
 }
 
@@ -1134,6 +1136,28 @@ mod tests {
         assert_eq!(
             drift(&second, &workspace).unwrap(),
             Some(Drift::LocalChanges)
+        );
+    }
+
+    #[test]
+    fn only_a_workspace_prepared_for_the_editor_needs_the_diff_base() {
+        let fixture = Fixture::new();
+        let remote = fixture.source.as_os_str();
+        let unknown_base = PullRequest {
+            base_sha: "f".repeat(40),
+            ..fixture.pr.clone()
+        };
+        let workspace =
+            ensure_exists_from_remote(&unknown_base, &fixture.locations(), remote).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.join("new name.rs")).unwrap(),
+            "reviewed source\n"
+        );
+        let error = prepare_from_remote(&unknown_base, &fixture.locations(), remote).unwrap_err();
+        assert!(error.to_string().contains("diff's base"), "{error}");
+        assert_eq!(
+            prepare_from_remote(&fixture.pr, &fixture.locations(), remote).unwrap(),
+            workspace
         );
     }
 
