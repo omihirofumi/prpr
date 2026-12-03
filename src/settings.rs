@@ -289,6 +289,8 @@ pub struct Settings {
     pub diff: DiffConfig,
     pub editor: EditorConfig,
     pub keybindings: crate::keybindings::Keybindings,
+    #[serde(skip)]
+    pub theme: crate::theme::Theme,
     #[serde(skip_serializing_if = "WorkspaceConfig::is_unset")]
     pub workspace: WorkspaceConfig,
 }

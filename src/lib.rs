@@ -11,5 +11,6 @@ pub mod model;
 pub mod notes;
 pub mod review;
 pub mod settings;
+pub mod theme;
 pub mod thread;
 pub mod workspace;

@@ -7,6 +7,7 @@ use prpr::{
     keybindings::{self, View},
     model::{ChangedFile, CheckState, ReviewStatus, Side},
     settings::{DiffLayout, Provider},
+    theme::Theme,
     thread::{Thread, matches_anchor, threads},
 };
 use ratatui::{
@@ -27,32 +28,17 @@ use crate::app::{
     OverviewState, PageTab, PickerKind, PreviewTab, ReviewState, TextInput,
 };
 
-const BACKGROUND: Color = Color::Rgb(24, 24, 23);
-const SIDEBAR: Color = Color::Rgb(29, 29, 28);
-const PANEL: Color = Color::Rgb(37, 37, 35);
-const BORDER: Color = Color::Rgb(58, 58, 54);
-const TEXT: Color = Color::Rgb(218, 216, 207);
-const ACCENT: Color = Color::Rgb(221, 185, 126);
-const MUTED: Color = Color::Rgb(144, 144, 134);
-const GREEN: Color = Color::Rgb(151, 189, 137);
-const RED: Color = Color::Rgb(218, 143, 132);
-const ADDITION: Color = Color::Rgb(31, 49, 37);
-const DELETION: Color = Color::Rgb(55, 34, 32);
-const SELECTED: Color = Color::Rgb(62, 57, 46);
-const SELECTED_ADDITION: Color = Color::Rgb(48, 74, 52);
-const SELECTED_DELETION: Color = Color::Rgb(83, 48, 43);
-const COMMENT: Color = Color::Rgb(35, 36, 38);
-const COMMENT_ACCENT: Color = Color::Rgb(155, 174, 199);
-const DRAFT: Color = Color::Rgb(44, 39, 29);
-const CODE_BACKGROUND: Color = Color::Rgb(32, 35, 39);
-
 #[derive(Clone)]
-struct ReviewMarkdown;
+struct ReviewMarkdown(Theme);
 
 impl tui_markdown::StyleSheet for ReviewMarkdown {
     fn heading(&self, level: u8) -> Style {
         Style::default()
-            .fg(if level <= 2 { ACCENT } else { TEXT })
+            .fg(if level <= 2 {
+                self.0.accent
+            } else {
+                self.0.text
+            })
             .bold()
     }
 
@@ -63,22 +49,24 @@ impl tui_markdown::StyleSheet for ReviewMarkdown {
         ""
     }
     fn code(&self) -> Style {
-        Style::default().fg(COMMENT_ACCENT).bg(CODE_BACKGROUND)
+        Style::default()
+            .fg(self.0.comment_accent)
+            .bg(self.0.code_background)
     }
     fn link(&self) -> Style {
-        Style::default().fg(COMMENT_ACCENT).underlined()
+        Style::default().fg(self.0.comment_accent).underlined()
     }
     fn blockquote(&self) -> Style {
-        Style::default().fg(MUTED).italic()
+        Style::default().fg(self.0.muted).italic()
     }
     fn list_marker(&self) -> Style {
-        Style::default().fg(ACCENT)
+        Style::default().fg(self.0.accent)
     }
     fn table_header(&self) -> Style {
-        Style::default().fg(ACCENT).bold()
+        Style::default().fg(self.0.accent).bold()
     }
     fn table_border(&self) -> Style {
-        Style::default().fg(BORDER)
+        Style::default().fg(self.0.border)
     }
     fn alert_icon(&self, _: tui_markdown::AlertKind) -> &str {
         ""
@@ -86,9 +74,9 @@ impl tui_markdown::StyleSheet for ReviewMarkdown {
     fn alert(&self, kind: tui_markdown::AlertKind) -> Style {
         use tui_markdown::AlertKind;
         Style::default().fg(match kind {
-            AlertKind::Warning | AlertKind::Caution => RED,
-            AlertKind::Tip => GREEN,
-            _ => COMMENT_ACCENT,
+            AlertKind::Warning | AlertKind::Caution => self.0.negative,
+            AlertKind::Tip => self.0.positive,
+            _ => self.0.comment_accent,
         })
     }
 }
@@ -236,9 +224,9 @@ fn strip_html_comments(body: &str) -> String {
     result
 }
 
-fn markdown_text(body: &str, width: u16) -> Text<'static> {
+fn markdown_text(body: &str, width: u16, theme: &Theme) -> Text<'static> {
     let width = usize::from(width.max(1));
-    let options = tui_markdown::Options::new(ReviewMarkdown).table_width(width as u16);
+    let options = tui_markdown::Options::new(ReviewMarkdown(*theme)).table_width(width as u16);
     let body = if body.contains("<!--") {
         strip_html_comments(body)
     } else {
@@ -252,7 +240,7 @@ fn markdown_text(body: &str, width: u16) -> Text<'static> {
         } else {
             line
         };
-        let code = line.style.bg == Some(CODE_BACKGROUND);
+        let code = line.style.bg == Some(theme.code_background);
         let plain = line.to_string();
         let leading = plain.len() - plain.trim_start().len();
         let marker = plain[leading..]
@@ -278,12 +266,15 @@ fn markdown_text(body: &str, width: u16) -> Text<'static> {
             if code {
                 row.spans.insert(
                     0,
-                    Span::styled("│ ", Style::default().fg(BORDER).bg(CODE_BACKGROUND)),
+                    Span::styled(
+                        "│ ",
+                        Style::default().fg(theme.border).bg(theme.code_background),
+                    ),
                 );
                 let padding = width.saturating_sub(row.width());
                 row.spans.push(Span::styled(
                     " ".repeat(padding),
-                    Style::default().bg(CODE_BACKGROUND),
+                    Style::default().bg(theme.code_background),
                 ));
             }
             rows.push(row);
@@ -293,9 +284,10 @@ fn markdown_text(body: &str, width: u16) -> Text<'static> {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    let theme = app.settings.theme;
     let area = frame.area();
     frame.render_widget(
-        Block::default().style(Style::default().bg(BACKGROUND).fg(TEXT)),
+        Block::default().style(Style::default().bg(theme.background).fg(theme.text)),
         area,
     );
     if area.width < 48 || area.height < 12 {
@@ -343,7 +335,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if let Some(input) = &app.search_prompt {
         frame.render_widget(
-            Paragraph::new(" /").style(Style::default().fg(ACCENT).bg(SIDEBAR)),
+            Paragraph::new(" /").style(Style::default().fg(theme.accent).bg(theme.sidebar)),
             status,
         );
         let field = Rect {
@@ -351,7 +343,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             width: status.width.saturating_sub(2),
             ..status
         };
-        frame.render_widget(Block::default().style(Style::default().bg(SIDEBAR)), field);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme.sidebar)),
+            field,
+        );
         draw_input(frame, input, field);
     } else {
         frame.render_widget(
@@ -363,13 +358,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .style(
                 Style::default()
                     .fg(if app.error {
-                        RED
+                        theme.negative
                     } else if app.busy {
-                        ACCENT
+                        theme.accent
                     } else {
-                        MUTED
+                        theme.muted
                     })
-                    .bg(SIDEBAR),
+                    .bg(theme.sidebar),
             ),
             status,
         );
@@ -468,7 +463,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         )
     };
     frame.render_widget(
-        Paragraph::new(keys).style(Style::default().fg(MUTED).bg(PANEL)),
+        Paragraph::new(keys).style(Style::default().fg(theme.muted).bg(theme.panel)),
         help,
     );
     let asking = matches!(app.dialog, Some(Dialog::Ask));
@@ -502,6 +497,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.settings.theme;
     if let Some(overview) = &app.overview {
         draw_overview_header(frame, app, overview, area);
         return;
@@ -538,10 +534,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     .areas(first);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {mode}"), Style::default().fg(ACCENT).bold()),
-            Span::styled(format!("   {context}"), Style::default().fg(TEXT)),
+            Span::styled(format!(" {mode}"), Style::default().fg(theme.accent).bold()),
+            Span::styled(format!("   {context}"), Style::default().fg(theme.text)),
         ]))
-        .style(Style::default().bg(SIDEBAR)),
+        .style(Style::default().bg(theme.sidebar)),
         label,
     );
     frame.render_widget(
@@ -554,7 +550,7 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             )
         })
         .right_aligned()
-        .style(Style::default().fg(MUTED).bg(SIDEBAR)),
+        .style(Style::default().fg(theme.muted).bg(theme.sidebar)),
         summary,
     );
     let subtitle = app.review.as_ref().map_or_else(
@@ -580,16 +576,18 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         },
     );
     frame.render_widget(
-        Paragraph::new(subtitle).style(Style::default().fg(TEXT).bg(SIDEBAR)),
+        Paragraph::new(subtitle).style(Style::default().fg(theme.text).bg(theme.sidebar)),
         second,
     );
     frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(rule.width))).style(Style::default().fg(BORDER)),
+        Paragraph::new("─".repeat(usize::from(rule.width)))
+            .style(Style::default().fg(theme.border)),
         rule,
     );
 }
 
 fn draw_overview_header(frame: &mut Frame, app: &App, overview: &OverviewState, area: Rect) {
+    let theme = &app.settings.theme;
     let metadata = &overview.metadata;
     let [first, title, rule] = Layout::vertical([
         Constraint::Length(1),
@@ -605,17 +603,20 @@ fn draw_overview_header(frame: &mut Frame, app: &App, overview: &OverviewState, 
     let label = if app.demo { "prpr · demo" } else { "prpr" };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!(" {label}"), Style::default().fg(ACCENT).bold()),
+            Span::styled(
+                format!(" {label}"),
+                Style::default().fg(theme.accent).bold(),
+            ),
             Span::styled(
                 if app.local_spec.is_some() {
                     "   local review".into()
                 } else {
                     format!("   {} #{}", metadata.id.repo, metadata.id.number)
                 },
-                Style::default().fg(TEXT),
+                Style::default().fg(theme.text),
             ),
         ]))
-        .style(Style::default().bg(SIDEBAR)),
+        .style(Style::default().bg(theme.sidebar)),
         identity,
     );
     let selection = app
@@ -639,20 +640,23 @@ fn draw_overview_header(frame: &mut Frame, app: &App, overview: &OverviewState, 
     frame.render_widget(
         Paragraph::new(summary)
             .right_aligned()
-            .style(Style::default().fg(MUTED).bg(SIDEBAR)),
+            .style(Style::default().fg(theme.muted).bg(theme.sidebar)),
         status,
     );
     frame.render_widget(
-        Paragraph::new(format!(" {}", metadata.title)).style(Style::default().fg(TEXT).bg(SIDEBAR)),
+        Paragraph::new(format!(" {}", metadata.title))
+            .style(Style::default().fg(theme.text).bg(theme.sidebar)),
         title,
     );
     frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(rule.width))).style(Style::default().fg(BORDER)),
+        Paragraph::new("─".repeat(usize::from(rule.width)))
+            .style(Style::default().fg(theme.border)),
         rule,
     );
 }
 
 fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.settings.theme;
     let keys = &app.settings.keybindings;
     let diff = if app.diff_loading {
         "Diff · loading"
@@ -672,8 +676,8 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
     };
     let selected = |active| {
         Style::default()
-            .fg(if active { ACCENT } else { MUTED })
-            .bg(if active { PANEL } else { SIDEBAR })
+            .fg(if active { theme.accent } else { theme.muted })
+            .bg(if active { theme.panel } else { theme.sidebar })
             .bold()
     };
     let mut spans = Vec::new();
@@ -695,21 +699,22 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
                 keys.primary("next_view"),
                 keys.primary("previous_view")
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(SIDEBAR)),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.sidebar)),
         area,
     );
 }
 
 fn draw_diff_placeholder(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.settings.theme;
     let mut lines = vec![Line::from("")];
     if let Some(error) = &app.diff_error {
         lines.push(Line::from(Span::styled(
             "  The diff could not be loaded.",
-            Style::default().fg(RED).bold(),
+            Style::default().fg(theme.negative).bold(),
         )));
         lines.push(Line::from(""));
         lines.extend(
@@ -722,20 +727,21 @@ fn draw_diff_placeholder(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         lines.push(Line::from(Span::styled(
             "  Loading changed files…",
-            Style::default().fg(ACCENT).bold(),
+            Style::default().fg(theme.accent).bold(),
         )));
         lines.push(Line::from(""));
         lines.push(Line::from("  PR details are available in 1 Overview."));
     }
     frame.render_widget(
         Paragraph::new(lines)
-            .style(Style::default().fg(TEXT))
+            .style(Style::default().fg(theme.text))
             .wrap(Wrap { trim: false }),
         area,
     );
 }
 
 fn draw_overview(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.settings.theme;
     let local = app.local_spec.is_some();
     let Some(overview) = &mut app.overview else {
         return;
@@ -752,22 +758,22 @@ fn draw_overview(frame: &mut Frame, app: &mut App, area: Rect) {
         )
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled(identity, Style::default().fg(TEXT)),
+        Span::styled(identity, Style::default().fg(theme.text)),
         Span::styled(
             format!(
                 " · {} changed files · +{} -{}",
                 metadata.changed_files, metadata.additions, metadata.deletions
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ),
     ])];
     if !metadata.url.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(" {}", metadata.url),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         )));
     }
-    lines.extend(activity_lines(&overview.activity));
+    lines.extend(activity_lines(&overview.activity, &theme));
     let [details, content] = Layout::vertical([
         Constraint::Length(lines.len() as u16 + 1),
         Constraint::Min(1),
@@ -775,39 +781,39 @@ fn draw_overview(frame: &mut Frame, app: &mut App, area: Rect) {
     .areas(area);
     frame.render_widget(Paragraph::new(lines), details);
     let body = overview_markdown(&metadata.body, &overview.activity, local);
-    overview.scroll = markdown(frame, &body, content, overview.scroll);
+    overview.scroll = markdown(frame, &body, content, overview.scroll, &theme);
 }
 
-fn activity_lines(activity: &ActivityStatus) -> Vec<Line<'static>> {
-    let label = |text: &str| Span::styled(format!(" {text:<7}"), Style::default().fg(MUTED));
+fn activity_lines(activity: &ActivityStatus, theme: &Theme) -> Vec<Line<'static>> {
+    let label = |text: &str| Span::styled(format!(" {text:<7}"), Style::default().fg(theme.muted));
     match activity {
         ActivityStatus::Unavailable => Vec::new(),
         ActivityStatus::Loading => vec![
             Line::from(vec![
                 label("Labels"),
-                Span::styled("loading…", Style::default().fg(MUTED)),
+                Span::styled("loading…", Style::default().fg(theme.muted)),
             ]),
             Line::from(vec![
                 label("CI"),
-                Span::styled("loading…", Style::default().fg(MUTED)),
+                Span::styled("loading…", Style::default().fg(theme.muted)),
             ]),
         ],
         ActivityStatus::Error(error) => vec![Line::from(vec![
             label("GitHub"),
             Span::styled(
                 format!("Labels, CI, and conversation unavailable: {error}"),
-                Style::default().fg(RED),
+                Style::default().fg(theme.negative),
             ),
         ])],
         ActivityStatus::Ready(activity) => {
             let mut labels = vec![label("Labels")];
             if activity.labels.is_empty() {
-                labels.push(Span::styled("none", Style::default().fg(MUTED)));
+                labels.push(Span::styled("none", Style::default().fg(theme.muted)));
             }
             for name in &activity.labels {
                 labels.push(Span::styled(
                     format!(" {name} "),
-                    Style::default().fg(COMMENT_ACCENT).bg(PANEL),
+                    Style::default().fg(theme.comment_accent).bg(theme.panel),
                 ));
                 labels.push(Span::raw(" "));
             }
@@ -815,22 +821,22 @@ fn activity_lines(activity: &ActivityStatus) -> Vec<Line<'static>> {
             if activity.checks.is_empty() {
                 checks.push(Span::styled(
                     "no checks reported",
-                    Style::default().fg(MUTED),
+                    Style::default().fg(theme.muted),
                 ));
             }
             let mut first = true;
             for (state, word, color) in [
-                (CheckState::Failed, "failed", RED),
-                (CheckState::Pending, "pending", ACCENT),
-                (CheckState::Passed, "passed", GREEN),
-                (CheckState::Skipped, "skipped", MUTED),
+                (CheckState::Failed, "failed", theme.negative),
+                (CheckState::Pending, "pending", theme.accent),
+                (CheckState::Passed, "passed", theme.positive),
+                (CheckState::Skipped, "skipped", theme.muted),
             ] {
                 let count = activity.count(state);
                 if count == 0 {
                     continue;
                 }
                 if !first {
-                    checks.push(Span::styled(" · ", Style::default().fg(MUTED)));
+                    checks.push(Span::styled(" · ", Style::default().fg(theme.muted)));
                 }
                 first = false;
                 checks.push(Span::styled(
@@ -899,6 +905,7 @@ fn overview_markdown(body: &str, activity: &ActivityStatus, local: bool) -> Stri
 }
 
 fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.settings.theme;
     let keys = &app.settings.keybindings;
     let local = app.local_spec.is_some();
     let Some(overview) = &mut app.overview else {
@@ -912,7 +919,7 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                 " AI guide not configured · {} chooses an agent",
                 keys.primary("choose_agent")
             ),
-            MUTED,
+            theme.muted,
         ),
         AiStatus::Waiting => (
             if app.diff_loading {
@@ -924,11 +931,11 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                     if local { "change" } else { "PR" }
                 )
             },
-            ACCENT,
+            theme.accent,
         ),
         AiStatus::Loading => (
             format!(" Preparing AI guide with {}…", app.settings.ai.provider),
-            ACCENT,
+            theme.accent,
         ),
         AiStatus::Ready(_) => (
             format!(
@@ -939,7 +946,7 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                 keys.primary("previous_reading_step"),
                 keys.primary("open_reading_step")
             ),
-            ACCENT,
+            theme.accent,
         ),
         AiStatus::Error(_) => (
             format!(
@@ -947,7 +954,7 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                 keys.primary("ai_guide"),
                 keys.primary("choose_agent")
             ),
-            RED,
+            theme.negative,
         ),
     };
     frame.render_widget(
@@ -973,10 +980,10 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                 width: narrative.width.min(98),
                 ..narrative
             };
-            let rows = overview_rows(analysis, narrative.width, !wide);
-            let scroll = draw_overview_rows(frame, &rows, overview, narrative);
+            let rows = overview_rows(analysis, narrative.width, !wide, &theme);
+            let scroll = draw_overview_rows(frame, &rows, overview, narrative, &theme);
             if wide {
-                draw_reading_guide(frame, analysis, overview.selected_step, guide);
+                draw_reading_guide(frame, analysis, overview.selected_step, guide, &theme);
             }
             overview.guide_scroll = scroll;
         }
@@ -993,7 +1000,8 @@ fn draw_guide(frame: &mut Frame, app: &mut App, area: Rect) {
                     keys.primary("ai_guide")
                 ),
             };
-            overview.guide_scroll = markdown(frame, &message, content, overview.guide_scroll);
+            overview.guide_scroll =
+                markdown(frame, &message, content, overview.guide_scroll, &theme);
         }
     }
 }
@@ -1015,17 +1023,17 @@ fn overview_gap(rows: &mut Vec<OverviewRow>) {
     }
 }
 
-fn overview_heading(rows: &mut Vec<OverviewRow>, heading: &str) {
+fn overview_heading(rows: &mut Vec<OverviewRow>, heading: &str, theme: &Theme) {
     overview_gap(rows);
     let (title, hint) = heading.split_once(" · ").unwrap_or((heading, ""));
     let mut spans = vec![
-        Span::styled("─ ", Style::default().fg(BORDER)),
-        Span::styled(title.to_owned(), Style::default().fg(ACCENT).bold()),
+        Span::styled("─ ", Style::default().fg(theme.border)),
+        Span::styled(title.to_owned(), Style::default().fg(theme.accent).bold()),
     ];
     if !hint.is_empty() {
         spans.push(Span::styled(
             format!("  {hint}"),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
     rows.push(OverviewRow {
@@ -1045,12 +1053,13 @@ fn overview_text(
     indent: usize,
     color: Color,
     step: Option<usize>,
+    theme: &Theme,
 ) {
     let available = usize::from(width.min(96)).saturating_sub(indent + 1).max(1) as u16;
-    for mut line in markdown_text(text, available).lines {
+    for mut line in markdown_text(text, available, theme).lines {
         line.spans.insert(0, Span::raw(" ".repeat(indent)));
         line.style = line.style.patch(Style::default().fg(color));
-        if color == ACCENT {
+        if color == theme.accent {
             line.style = line.style.bold();
         }
         rows.push(OverviewRow { line, step });
@@ -1084,16 +1093,22 @@ fn reading_step_label(index: usize, step: &prpr::analysis::ReadingStep) -> Strin
     )
 }
 
-fn overview_reading_order(rows: &mut Vec<OverviewRow>, analysis: &Analysis, width: u16) {
-    overview_heading(rows, "Reading order");
+fn overview_reading_order(
+    rows: &mut Vec<OverviewRow>,
+    analysis: &Analysis,
+    width: u16,
+    theme: &Theme,
+) {
+    overview_heading(rows, "Reading order", theme);
     if analysis.reading_order.is_empty() {
         overview_text(
             rows,
             "No reading order was provided.",
             width,
             2,
-            MUTED,
+            theme.muted,
             None,
+            theme,
         );
     }
     for (index, step) in analysis.reading_order.iter().enumerate() {
@@ -1102,10 +1117,10 @@ fn overview_reading_order(rows: &mut Vec<OverviewRow>, analysis: &Analysis, widt
             &reading_step_label(index, step),
             width,
             2,
-            COMMENT_ACCENT,
+            theme.comment_accent,
             Some(index),
         );
-        overview_text(rows, &step.reason, width, 4, TEXT, Some(index));
+        overview_text(rows, &step.reason, width, 4, theme.text, Some(index), theme);
         rows.push(OverviewRow {
             line: Line::from(""),
             step: None,
@@ -1113,75 +1128,122 @@ fn overview_reading_order(rows: &mut Vec<OverviewRow>, analysis: &Analysis, widt
     }
 }
 
-fn overview_rows(analysis: &Analysis, width: u16, include_guide: bool) -> Vec<OverviewRow> {
+fn overview_rows(
+    analysis: &Analysis,
+    width: u16,
+    include_guide: bool,
+    theme: &Theme,
+) -> Vec<OverviewRow> {
     let mut rows = Vec::new();
-    overview_heading(&mut rows, "Summary");
-    overview_text(&mut rows, &analysis.summary, width, 2, TEXT, None);
+    overview_heading(&mut rows, "Summary", theme);
+    overview_text(
+        &mut rows,
+        &analysis.summary,
+        width,
+        2,
+        theme.text,
+        None,
+        theme,
+    );
     let basis = match analysis.intent.basis.as_str() {
         "author_description" => "from author description",
         "inferred_from_diff" => "inferred from diff",
         _ => "unknown basis",
     };
-    overview_heading(&mut rows, &format!("Intent · {basis}"));
-    overview_text(&mut rows, &analysis.intent.text, width, 2, TEXT, None);
-    overview_heading(&mut rows, "Main changes");
+    overview_heading(&mut rows, &format!("Intent · {basis}"), theme);
+    overview_text(
+        &mut rows,
+        &analysis.intent.text,
+        width,
+        2,
+        theme.text,
+        None,
+        theme,
+    );
+    overview_heading(&mut rows, "Main changes", theme);
     if analysis.changes.is_empty() {
         overview_text(
             &mut rows,
             "No changes were summarized.",
             width,
             2,
-            MUTED,
+            theme.muted,
             None,
+            theme,
         );
     }
     for change in &analysis.changes {
         overview_gap(&mut rows);
-        overview_text(&mut rows, &change.title, width, 2, ACCENT, None);
-        overview_text(&mut rows, &change.detail, width, 4, TEXT, None);
+        overview_text(
+            &mut rows,
+            &change.title,
+            width,
+            2,
+            theme.accent,
+            None,
+            theme,
+        );
+        overview_text(&mut rows, &change.detail, width, 4, theme.text, None, theme);
         if !change.files.is_empty() {
             overview_literal(
                 &mut rows,
                 &format!("Files: {}", change.files.join(", ")),
                 width,
                 4,
-                MUTED,
+                theme.muted,
                 None,
             );
         }
     }
     if include_guide {
-        overview_reading_order(&mut rows, analysis, width);
+        overview_reading_order(&mut rows, analysis, width, theme);
     }
-    overview_heading(&mut rows, "Review risks");
+    overview_heading(&mut rows, "Review risks", theme);
     if analysis.risks.is_empty() {
-        overview_text(&mut rows, "No risks were listed.", width, 2, MUTED, None);
+        overview_text(
+            &mut rows,
+            "No risks were listed.",
+            width,
+            2,
+            theme.muted,
+            None,
+            theme,
+        );
     }
     for risk in &analysis.risks {
         overview_gap(&mut rows);
-        overview_text(&mut rows, &risk.title, width, 2, ACCENT, None);
-        overview_text(&mut rows, &risk.detail, width, 4, TEXT, None);
+        overview_text(&mut rows, &risk.title, width, 2, theme.accent, None, theme);
+        overview_text(&mut rows, &risk.detail, width, 4, theme.text, None, theme);
         if !risk.files.is_empty() {
             overview_literal(
                 &mut rows,
                 &format!("Files: {}", risk.files.join(", ")),
                 width,
                 4,
-                MUTED,
+                theme.muted,
                 None,
             );
         }
     }
-    overview_heading(&mut rows, "Verification");
-    overview_text(&mut rows, "Existing tests", width, 2, GREEN, None);
+    overview_heading(&mut rows, "Verification", theme);
+    overview_text(
+        &mut rows,
+        "Existing tests",
+        width,
+        2,
+        theme.positive,
+        None,
+        theme,
+    );
     if analysis.verification.existing_tests.is_empty() {
         overview_text(
             &mut rows,
             "None identified in the supplied context.",
             width,
             4,
-            MUTED,
+            theme.muted,
             None,
+            theme,
         );
     }
     for test in &analysis.verification.existing_tests {
@@ -1190,32 +1252,65 @@ fn overview_rows(analysis: &Analysis, width: u16, include_guide: bool) -> Vec<Ov
             &format!("- {test}"),
             width,
             4,
-            COMMENT_ACCENT,
+            theme.comment_accent,
             None,
         );
     }
-    overview_text(&mut rows, "Suggested checks", width, 2, GREEN, None);
+    overview_text(
+        &mut rows,
+        "Suggested checks",
+        width,
+        2,
+        theme.positive,
+        None,
+        theme,
+    );
     if analysis.verification.suggested_checks.is_empty() {
         overview_text(
             &mut rows,
             "No additional checks were listed.",
             width,
             4,
-            MUTED,
+            theme.muted,
             None,
+            theme,
         );
     }
     for check in &analysis.verification.suggested_checks {
-        overview_text(&mut rows, &format!("- {check}"), width, 4, TEXT, None);
+        overview_text(
+            &mut rows,
+            &format!("- {check}"),
+            width,
+            4,
+            theme.text,
+            None,
+            theme,
+        );
     }
-    overview_heading(&mut rows, "Unknowns");
+    overview_heading(&mut rows, "Unknowns", theme);
     if analysis.verification.unknowns.is_empty() {
-        overview_text(&mut rows, "No unknowns were listed.", width, 2, MUTED, None);
+        overview_text(
+            &mut rows,
+            "No unknowns were listed.",
+            width,
+            2,
+            theme.muted,
+            None,
+            theme,
+        );
     }
     for unknown in &analysis.verification.unknowns {
-        overview_text(&mut rows, &format!("- {unknown}"), width, 2, TEXT, None);
+        overview_text(
+            &mut rows,
+            &format!("- {unknown}"),
+            width,
+            2,
+            theme.text,
+            None,
+            theme,
+        );
     }
-    overview_heading(&mut rows, "Context coverage");
+    overview_heading(&mut rows, "Context coverage", theme);
     overview_text(
         &mut rows,
         &format!(
@@ -1226,8 +1321,9 @@ fn overview_rows(analysis: &Analysis, width: u16, include_guide: bool) -> Vec<Ov
         ),
         width,
         2,
-        MUTED,
+        theme.muted,
         None,
+        theme,
     );
     for file in &analysis.coverage.omitted_files {
         overview_literal(
@@ -1235,7 +1331,7 @@ fn overview_rows(analysis: &Analysis, width: u16, include_guide: bool) -> Vec<Ov
             &format!("Omitted: {file}"),
             width,
             2,
-            MUTED,
+            theme.muted,
             None,
         );
     }
@@ -1245,7 +1341,7 @@ fn overview_rows(analysis: &Analysis, width: u16, include_guide: bool) -> Vec<Ov
             &format!("No text diff: {file}"),
             width,
             2,
-            MUTED,
+            theme.muted,
             None,
         );
     }
@@ -1257,6 +1353,7 @@ fn draw_overview_rows(
     rows: &[OverviewRow],
     overview: &OverviewState,
     area: Rect,
+    theme: &Theme,
 ) -> u16 {
     if area.width == 0 || area.height == 0 {
         return 0;
@@ -1276,34 +1373,40 @@ fn draw_overview_rows(
         let selected = row.step == Some(overview.selected_step);
         frame.render_widget(
             Paragraph::new(row.line.clone()).style(Style::default().bg(if selected {
-                PANEL
+                theme.panel
             } else {
-                BACKGROUND
+                theme.background
             })),
             Rect::new(area.x, area.y + offset as u16, area.width, 1),
         );
     }
-    draw_scrollbar(frame, area, rows.len(), start);
+    draw_scrollbar(frame, area, rows.len(), start, theme);
     start.min(u16::MAX as usize) as u16
 }
 
-fn draw_reading_guide(frame: &mut Frame, analysis: &Analysis, selected_step: usize, area: Rect) {
+fn draw_reading_guide(
+    frame: &mut Frame,
+    analysis: &Analysis,
+    selected_step: usize,
+    area: Rect,
+    theme: &Theme,
+) {
     let block = Block::default()
         .borders(Borders::LEFT)
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().bg(SIDEBAR));
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.sidebar));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [heading, list] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
     frame.render_widget(
         Paragraph::new(" Reading order\n Choose a step to open in Diff")
-            .style(Style::default().fg(ACCENT)),
+            .style(Style::default().fg(theme.accent)),
         heading,
     );
     if analysis.reading_order.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No reading order provided.").style(Style::default().fg(MUTED)),
+            Paragraph::new(" No reading order provided.").style(Style::default().fg(theme.muted)),
             list,
         );
         return;
@@ -1321,12 +1424,12 @@ fn draw_reading_guide(frame: &mut Frame, analysis: &Analysis, selected_step: usi
             .map(|line| {
                 Line::from(Span::styled(
                     format!(" {line}"),
-                    Style::default().fg(COMMENT_ACCENT),
+                    Style::default().fg(theme.comment_accent),
                 ))
             })
             .collect::<Vec<_>>();
             lines.extend(
-                markdown_text(&step.reason, list.width.saturating_sub(3).max(1))
+                markdown_text(&step.reason, list.width.saturating_sub(3).max(1), theme)
                     .lines
                     .into_iter()
                     .map(|mut line| {
@@ -1341,7 +1444,7 @@ fn draw_reading_guide(frame: &mut Frame, analysis: &Analysis, selected_step: usi
     let mut state = ListState::default().with_selected(Some(selected_step));
     frame.render_stateful_widget(
         List::new(items)
-            .highlight_style(Style::default().bg(PANEL))
+            .highlight_style(Style::default().bg(theme.panel))
             .highlight_symbol("›"),
         list,
         &mut state,
@@ -1375,7 +1478,7 @@ fn markdown_area(area: Rect) -> Rect {
     )
 }
 
-fn draw_scrollbar(frame: &mut Frame, area: Rect, content: usize, position: usize) {
+fn draw_scrollbar(frame: &mut Frame, area: Rect, content: usize, position: usize, theme: &Theme) {
     if content <= usize::from(area.height) || area.width == 0 || area.height == 0 {
         return;
     }
@@ -1384,17 +1487,17 @@ fn draw_scrollbar(frame: &mut Frame, area: Rect, content: usize, position: usize
         .end_symbol(None)
         .thumb_symbol("┃")
         .track_symbol(Some("│"))
-        .thumb_style(Style::default().fg(ACCENT))
-        .track_style(Style::default().fg(BORDER));
+        .thumb_style(Style::default().fg(theme.accent))
+        .track_style(Style::default().fg(theme.border));
     let mut state = ScrollbarState::new(content)
         .position(position)
         .viewport_content_length(usize::from(area.height));
     frame.render_stateful_widget(scrollbar, area, &mut state);
 }
 
-fn markdown(frame: &mut Frame, body: &str, area: Rect, scroll: u16) -> u16 {
+fn markdown(frame: &mut Frame, body: &str, area: Rect, scroll: u16, theme: &Theme) -> u16 {
     let content = markdown_area(area);
-    let text = markdown_text(body, content.width);
+    let text = markdown_text(body, content.width, theme);
     let total = text.lines.len();
     let limit = total
         .saturating_sub(usize::from(content.height))
@@ -1402,15 +1505,16 @@ fn markdown(frame: &mut Frame, body: &str, area: Rect, scroll: u16) -> u16 {
     let scroll = scroll.min(limit);
     frame.render_widget(
         Paragraph::new(text)
-            .style(Style::default().fg(TEXT))
+            .style(Style::default().fg(theme.text))
             .scroll((scroll, 0)),
         content,
     );
-    draw_scrollbar(frame, area, total, usize::from(scroll));
+    draw_scrollbar(frame, area, total, usize::from(scroll), theme);
     scroll
 }
 
 fn draw_inbox(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.settings.theme;
     let selected = app
         .visible_prs()
         .get(app.selected_pr)
@@ -1447,7 +1551,11 @@ fn draw_inbox(frame: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)
-        .border_style(Style::default().fg(if !app.preview.focused { ACCENT } else { BORDER }));
+        .border_style(Style::default().fg(if !app.preview.focused {
+            theme.accent
+        } else {
+            theme.border
+        }));
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     let prs = app.visible_prs();
@@ -1463,25 +1571,27 @@ r loads them · # opens a PR"
 # opens a PR · / filters · r refreshes"
             })
             .wrap(Wrap { trim: false })
-            .style(Style::default().fg(MUTED)),
+            .style(Style::default().fg(theme.muted)),
             inner,
         );
     } else {
         let rows = prs.iter().map(|pr| {
             Row::new(vec![
                 match pr.review_status {
-                    ReviewStatus::Approved => Cell::from("✓").style(Style::default().fg(GREEN)),
+                    ReviewStatus::Approved => {
+                        Cell::from("✓").style(Style::default().fg(theme.positive))
+                    }
                     ReviewStatus::ChangesRequested => {
-                        Cell::from("✗").style(Style::default().fg(RED))
+                        Cell::from("✗").style(Style::default().fg(theme.negative))
                     }
                     ReviewStatus::Pending => Cell::from(" "),
                 },
                 Cell::from(if pr.awaiting_review { "●" } else { " " })
-                    .style(Style::default().fg(ACCENT)),
+                    .style(Style::default().fg(theme.accent)),
                 Cell::from(if pr.draft { "D" } else { " " }),
-                Cell::from(format!("#{}", pr.id.number)).style(Style::default().fg(ACCENT)),
+                Cell::from(format!("#{}", pr.id.number)).style(Style::default().fg(theme.accent)),
                 Cell::from(pr.title.clone()),
-                Cell::from(pr.author.clone()).style(Style::default().fg(MUTED)),
+                Cell::from(pr.author.clone()).style(Style::default().fg(theme.muted)),
             ])
         });
         let table = Table::new(
@@ -1497,11 +1607,11 @@ r loads them · # opens a PR"
         )
         .header(
             Row::new(["", "", "", "PR", "TITLE", "AUTHOR"])
-                .style(Style::default().fg(MUTED))
+                .style(Style::default().fg(theme.muted))
                 .bottom_margin(1),
         )
         .column_spacing(1)
-        .row_highlight_style(Style::default().bg(PANEL).fg(TEXT))
+        .row_highlight_style(Style::default().bg(theme.panel).fg(theme.text))
         .highlight_symbol("› ");
         frame.render_stateful_widget(
             table,
@@ -1521,7 +1631,11 @@ r loads them · # opens a PR"
             app.settings.keybindings.primary("toggle_preview"),
             app.settings.keybindings.primary("preview_position")
         ))
-        .border_style(Style::default().fg(if app.preview.focused { ACCENT } else { BORDER }));
+        .border_style(Style::default().fg(if app.preview.focused {
+            theme.accent
+        } else {
+            theme.border
+        }));
     let inner = block.inner(preview_area);
     frame.render_widget(block, preview_area);
     let Some(pr) = selected else {
@@ -1535,9 +1649,9 @@ r loads them · # opens a PR"
     .areas(inner);
     let style = |tab| {
         Style::default().fg(if app.preview.tab == tab {
-            ACCENT
+            theme.accent
         } else {
-            MUTED
+            theme.muted
         })
     };
     frame.render_widget(
@@ -1564,7 +1678,7 @@ r loads them · # opens a PR"
         Paragraph::new(vec![
             Line::from(Span::styled(
                 pr.title.clone(),
-                Style::default().fg(TEXT).bold(),
+                Style::default().fg(theme.text).bold(),
             )),
             Line::from(Span::styled(
                 format!(
@@ -1573,7 +1687,7 @@ r loads them · # opens a PR"
                     pr.author,
                     if pr.draft { " · draft" } else { "" }
                 ),
-                Style::default().fg(MUTED),
+                Style::default().fg(theme.muted),
             )),
             Line::from(""),
         ]),
@@ -1586,7 +1700,7 @@ r loads them · # opens a PR"
     };
     let guide = app.preview.guides.get(&crate::app::preview_key(&pr.id));
     let scroll = if app.preview.tab == PreviewTab::Description {
-        markdown(frame, body, content, app.preview.scroll)
+        markdown(frame, body, content, app.preview.scroll, &theme)
     } else if let Some(crate::app::PreviewGuide {
         status: AiStatus::Ready(analysis),
         revision,
@@ -1602,10 +1716,11 @@ r loads them · # opens a PR"
             ),
             content.width,
             0,
-            MUTED,
+            theme.muted,
             None,
+            &theme,
         );
-        rows.extend(overview_rows(analysis, content.width, true));
+        rows.extend(overview_rows(analysis, content.width, true, &theme));
         let start = usize::from(app.preview.scroll)
             .min(rows.len().saturating_sub(usize::from(content.height)));
         for (offset, row) in rows
@@ -1619,7 +1734,7 @@ r loads them · # opens a PR"
                 Rect::new(content.x, content.y + offset as u16, content.width, 1),
             );
         }
-        draw_scrollbar(frame, content, rows.len(), start);
+        draw_scrollbar(frame, content, rows.len(), start, &theme);
         start.min(u16::MAX as usize) as u16
     } else {
         let hint = match guide.map(|guide| &guide.status) {
@@ -1634,6 +1749,7 @@ r loads them · # opens a PR"
             &format!("{hint}\n\n{body}"),
             content,
             app.preview.scroll,
+            &theme,
         )
     };
     app.preview.scroll = scroll;
@@ -1642,11 +1758,12 @@ r loads them · # opens a PR"
 /// Conversation with the AI agent, docked beside the review or drawn over it when the
 /// terminal is too narrow; returns the transcript scroll actually used.
 fn draw_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) -> u16 {
+    let theme = &app.settings.theme;
     frame.render_widget(Clear, area);
     let block = Block::bordered()
         .title(format!(" AI chat · {} ", app.settings.ai.provider))
-        .border_style(Style::default().fg(if focused { ACCENT } else { BORDER }))
-        .style(Style::default().fg(TEXT).bg(PANEL));
+        .border_style(Style::default().fg(if focused { theme.accent } else { theme.border }))
+        .style(Style::default().fg(theme.text).bg(theme.panel));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let text_width = usize::from(inner.width.saturating_sub(4)).max(1);
@@ -1678,35 +1795,35 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) -> u16 {
     };
     frame.render_widget(
         Paragraph::new(Text::from(lines))
-            .style(Style::default().fg(TEXT))
+            .style(Style::default().fg(theme.text))
             .scroll((scroll, 0)),
         content,
     );
-    draw_scrollbar(frame, transcript, total, usize::from(scroll));
+    draw_scrollbar(frame, transcript, total, usize::from(scroll), theme);
 
     let chip = match app.chat_focus() {
         Ok(Some(focus)) => Line::from(vec![
-            Span::styled(" @ ", Style::default().fg(MUTED)),
-            Span::styled(focus.label, Style::default().fg(ACCENT)),
+            Span::styled(" @ ", Style::default().fg(theme.muted)),
+            Span::styled(focus.label, Style::default().fg(theme.accent)),
         ]),
         Ok(None) => Line::from(vec![
-            Span::styled(" @ ", Style::default().fg(MUTED)),
-            Span::styled("Entire changeset", Style::default().fg(ACCENT)),
+            Span::styled(" @ ", Style::default().fg(theme.muted)),
+            Span::styled("Entire changeset", Style::default().fg(theme.accent)),
             Span::styled(
                 format!(" · lines attach on Diff ({})", app.shortcut("diff")),
-                Style::default().fg(MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]),
         Err(error) => Line::styled(
             format!(" Nothing attached: {error}"),
-            Style::default().fg(RED),
+            Style::default().fg(theme.negative),
         ),
     };
     frame.render_widget(Paragraph::new(chip), attached);
 
     let border = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if focused { ACCENT } else { BORDER }))
+        .border_style(Style::default().fg(if focused { theme.accent } else { theme.border }))
         .padding(Padding::horizontal(1));
     let field = border.inner(composer);
     frame.render_widget(border, composer);
@@ -1717,7 +1834,7 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) -> u16 {
             format!("{} to ask about this change", app.shortcut("ask"))
         };
         frame.render_widget(
-            Paragraph::new(placeholder).style(Style::default().fg(MUTED)),
+            Paragraph::new(placeholder).style(Style::default().fg(theme.muted)),
             field,
         );
     } else {
@@ -1729,7 +1846,7 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) -> u16 {
                     .map(|row| Line::raw(row.clone()))
                     .collect::<Vec<_>>(),
             )
-            .style(Style::default().fg(if focused { TEXT } else { MUTED })),
+            .style(Style::default().fg(if focused { theme.text } else { theme.muted })),
             field,
         );
     }
@@ -1758,20 +1875,20 @@ fn draw_chat(frame: &mut Frame, app: &App, area: Rect, focused: bool) -> u16 {
         format!(" Enter send · {newline} newline · Esc back")
     };
     frame.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(MUTED)),
+        Paragraph::new(hint).style(Style::default().fg(theme.muted)),
         footer,
     );
     scroll
 }
-const USER_MESSAGE: Color = Color::Rgb(47, 46, 42);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Transcript lines and the row where the latest exchange starts, so a new answer opens at its question.
 fn chat_transcript(app: &App, width: usize) -> (Vec<Line<'static>>, usize) {
+    let theme = &app.settings.theme;
     let mut lines = Vec::new();
     let mut latest = 0;
     let question = |lines: &mut Vec<Line<'static>>, text: &str, scope: &str| {
-        let background = Style::default().bg(USER_MESSAGE);
+        let background = Style::default().bg(theme.user_message);
         for (index, row) in wrap_comment(text.trim_end(), width.saturating_sub(4).max(1))
             .into_iter()
             .enumerate()
@@ -1780,22 +1897,22 @@ fn chat_transcript(app: &App, width: usize) -> (Vec<Line<'static>>, usize) {
             lines.push(Line::from(vec![
                 Span::styled(
                     if index == 0 { " › " } else { "   " },
-                    background.fg(ACCENT),
+                    background.fg(theme.accent),
                 ),
-                Span::styled(row, background.fg(TEXT)),
+                Span::styled(row, background.fg(theme.text)),
                 Span::styled(" ".repeat(pad), background),
             ]));
         }
         lines.push(Line::styled(
             format!("   @ {scope}"),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ));
         lines.push(Line::default());
     };
     for turn in &app.chat.turns {
         latest = lines.len();
         question(&mut lines, &turn.question, &turn.scope);
-        lines.extend(markdown_text(&answer_markdown(&turn.response), width as u16).lines);
+        lines.extend(markdown_text(&answer_markdown(&turn.response), width as u16, theme).lines);
         lines.push(Line::default());
     }
     if let Some((text, scope)) = &app.chat.pending {
@@ -1808,42 +1925,42 @@ fn chat_transcript(app: &App, width: usize) -> (Vec<Line<'static>>, usize) {
                     " {} ",
                     SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()]
                 ),
-                Style::default().fg(ACCENT),
+                Style::default().fg(theme.accent),
             ),
             Span::styled(
                 format!("Thinking… {}s", elapsed.as_secs()),
-                Style::default().fg(MUTED),
+                Style::default().fg(theme.muted),
             ),
         ]));
     }
     if let Some(error) = &app.chat.error {
         latest = lines.len();
         for row in wrap_comment(&format!("Request failed: {error}"), width) {
-            lines.push(Line::styled(row, Style::default().fg(RED)));
+            lines.push(Line::styled(row, Style::default().fg(theme.negative)));
         }
         lines.push(Line::styled(
             "Edit the question below and press Enter to retry.",
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         ));
     }
     if lines.is_empty() {
         lines.push(Line::styled(
             "Ask about this change",
-            Style::default().fg(ACCENT),
+            Style::default().fg(theme.accent),
         ));
         lines.push(Line::default());
         for row in wrap_comment(
             "Each question carries what is attached below: the cursor line or selection on Diff, otherwise the whole changeset. Follow-ups keep the conversation, so select other lines and ask again.",
             width,
         ) {
-            lines.push(Line::styled(row, Style::default().fg(MUTED)));
+            lines.push(Line::styled(row, Style::default().fg(theme.muted)));
         }
         lines.push(Line::default());
         for row in wrap_comment(
             "↑ recalls earlier questions · /new starts over · Ctrl-d / Ctrl-u scroll",
             width,
         ) {
-            lines.push(Line::styled(row, Style::default().fg(MUTED)));
+            lines.push(Line::styled(row, Style::default().fg(theme.muted)));
         }
     }
     (lines, latest)
@@ -1968,7 +2085,12 @@ fn sidebar_indent(depth: usize, width: u16) -> String {
     " ".repeat((depth * 2).min(usize::from(width) / 3))
 }
 
-fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<SidebarRow> {
+fn sidebar_rows(
+    review: &ReviewState,
+    items: &[inbox::Item],
+    width: u16,
+    theme: &Theme,
+) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
     let filenames = review
         .data
@@ -1997,7 +2119,7 @@ fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<
                 file: None,
                 line: Line::from(Span::styled(
                     format!("{prefix}{}", truncate_path(&segment.label, room)),
-                    Style::default().fg(MUTED),
+                    Style::default().fg(theme.muted),
                 )),
             });
             open.push(segment.path.clone());
@@ -2016,9 +2138,9 @@ fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<
             _ => "M",
         };
         let status_color = match file.status.as_str() {
-            "added" => GREEN,
-            "removed" => RED,
-            _ => ACCENT,
+            "added" => theme.positive,
+            "removed" => theme.negative,
+            _ => theme.accent,
         };
         let counts = if width >= 27 {
             format!(" +{} -{}", file.additions, file.deletions)
@@ -2041,14 +2163,14 @@ fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<
             })
             .collect::<Vec<_>>();
         let (thread_marker, thread_color) = if unresolved.is_empty() {
-            (String::new(), MUTED)
+            (String::new(), theme.muted)
         } else if unresolved
             .iter()
             .any(|item| item.status == inbox::Status::NeedsYou)
         {
-            (format!(" ●{}", unresolved.len()), ACCENT)
+            (format!(" ●{}", unresolved.len()), theme.accent)
         } else {
-            (format!(" ○{}", unresolved.len()), COMMENT_ACCENT)
+            (format!(" ○{}", unresolved.len()), theme.comment_accent)
         };
         let prefix = format!(" {indentation}{status} ");
         let remaining = usize::from(width).saturating_sub(
@@ -2062,10 +2184,10 @@ fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<
             file: Some(index),
             line: Line::from(vec![
                 Span::styled(prefix, Style::default().fg(status_color)),
-                Span::styled(filename, Style::default().fg(TEXT)),
+                Span::styled(filename, Style::default().fg(theme.text)),
                 Span::styled(thread_marker, Style::default().fg(thread_color)),
-                Span::styled(draft_marker, Style::default().fg(ACCENT)),
-                Span::styled(counts, Style::default().fg(MUTED)),
+                Span::styled(draft_marker, Style::default().fg(theme.accent)),
+                Span::styled(counts, Style::default().fg(theme.muted)),
             ]),
         });
     }
@@ -2073,6 +2195,7 @@ fn sidebar_rows(review: &ReviewState, items: &[inbox::Item], width: u16) -> Vec<
 }
 
 fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
+    let theme = &app.settings.theme;
     let review = app.review.as_ref().unwrap();
     let width = if area.width >= 160 {
         40
@@ -2091,8 +2214,8 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     if app.file_sidebar {
         let sidebar = Block::default()
             .borders(Borders::RIGHT)
-            .border_style(Style::default().fg(BORDER))
-            .style(Style::default().bg(SIDEBAR));
+            .border_style(Style::default().fg(theme.border))
+            .style(Style::default().bg(theme.sidebar));
         let inner = sidebar.inner(files_area);
         frame.render_widget(sidebar, files_area);
         let [files_header, files_body] =
@@ -2108,13 +2231,13 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
                 review.data.files.len()
             ))
             .style(Style::default().fg(if review.focus == Focus::Files {
-                ACCENT
+                theme.accent
             } else {
-                MUTED
+                theme.muted
             })),
             files_header,
         );
-        let rows = sidebar_rows(review, &app.comment_items(), files_body.width);
+        let rows = sidebar_rows(review, &app.comment_items(), files_body.width, theme);
         let selected = rows
             .iter()
             .position(|row| row.file == Some(review.selected_file))
@@ -2137,7 +2260,11 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
                     .map(|row| ListItem::new(row.line))
                     .collect::<Vec<_>>(),
             )
-            .highlight_style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD))
+            .highlight_style(
+                Style::default()
+                    .bg(theme.selected)
+                    .add_modifier(Modifier::BOLD),
+            )
             .highlight_symbol(""),
             files_body,
             &mut state,
@@ -2145,7 +2272,7 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
     }
     let [file_header, content] =
         Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(diff_area);
-    draw_file_header(frame, review, app.comments_loading, file_header);
+    draw_file_header(frame, review, app.comments_loading, file_header, theme);
     let split = content.width >= 60
         && app.diff_split.unwrap_or(match app.settings.diff.layout {
             DiffLayout::Unified => false,
@@ -2160,6 +2287,7 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
         content.width,
         split,
         app.wrap(),
+        theme,
     );
     let height = usize::from(content.height);
     let selected = rows
@@ -2193,13 +2321,19 @@ fn draw_review(frame: &mut Frame, app: &App, area: Rect) {
         .enumerate()
     {
         frame.render_widget(
-            Paragraph::new(row.line).style(Style::default().bg(row.background).fg(TEXT)),
+            Paragraph::new(row.line).style(Style::default().bg(row.background).fg(theme.text)),
             Rect::new(content.x, content.y + offset as u16, content.width, 1),
         );
     }
 }
 
-fn draw_file_header(frame: &mut Frame, review: &ReviewState, comments_loading: bool, area: Rect) {
+fn draw_file_header(
+    frame: &mut Frame,
+    review: &ReviewState,
+    comments_loading: bool,
+    area: Rect,
+    theme: &Theme,
+) {
     let Some(file) = review.current_file() else {
         return;
     };
@@ -2224,18 +2358,27 @@ fn draw_file_header(frame: &mut Frame, review: &ReviewState, comments_loading: b
         .min(usize::from(area.width.saturating_sub(8))) as u16;
     let [path, stats] =
         Layout::horizontal([Constraint::Min(8), Constraint::Length(stats_width)]).areas(heading);
-    frame.render_widget(Block::default().style(Style::default().bg(PANEL)), area);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.panel)),
+        area,
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
             format!(" {title}"),
-            Style::default().fg(TEXT).bold(),
+            Style::default().fg(theme.text).bold(),
         )),
         path,
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!(" +{}", file.additions), Style::default().fg(GREEN)),
-            Span::styled(format!(" -{} ", file.deletions), Style::default().fg(RED)),
+            Span::styled(
+                format!(" +{}", file.additions),
+                Style::default().fg(theme.positive),
+            ),
+            Span::styled(
+                format!(" -{} ", file.deletions),
+                Style::default().fg(theme.negative),
+            ),
         ]))
         .right_aligned(),
         stats,
@@ -2284,7 +2427,7 @@ fn draw_file_header(frame: &mut Frame, review: &ReviewState, comments_loading: b
                 }
             )
         })
-        .style(Style::default().fg(MUTED)),
+        .style(Style::default().fg(theme.muted)),
         metadata,
     );
 }
@@ -2317,6 +2460,7 @@ fn review_rows(
     width: u16,
     split: bool,
     wrap: bool,
+    theme: &Theme,
 ) -> Vec<ViewRow> {
     let mut rows = Vec::new();
     let Some(file) = review.current_file() else {
@@ -2361,14 +2505,14 @@ fn review_rows(
     if lines.is_empty() {
         rows.push(ViewRow::text(
             " No text diff available for this file.",
-            BACKGROUND,
-            MUTED,
+            theme.background,
+            theme.muted,
         ));
         if !review.show_comments || (unmatched.is_empty() && unmatched_drafts.is_empty()) {
             rows.push(ViewRow::text(
                 " Source unavailable here · use the command palette",
-                BACKGROUND,
-                MUTED,
+                theme.background,
+                theme.muted,
             ));
         }
     }
@@ -2409,6 +2553,7 @@ fn review_rows(
             if wrap { 0 } else { review.horizontal },
             digits,
             gutter,
+            theme,
         );
         row.source = Some(index);
         if !wrap {
@@ -2431,7 +2576,7 @@ fn review_rows(
     for (left, right) in groups {
         let first = left.or(right).unwrap_or_default();
         if lines[first].kind == LineKind::Hunk && first > 0 {
-            rows.push(ViewRow::text("", BACKGROUND, MUTED));
+            rows.push(ViewRow::text("", theme.background, theme.muted));
         }
         let full_width = !split || matches!(lines[first].kind, LineKind::Hunk | LineKind::Meta);
         if full_width {
@@ -2448,7 +2593,7 @@ fn review_rows(
             loop {
                 match (left.next(), right.next()) {
                     (None, None) => break,
-                    (left, right) => rows.push(split_row(left, right, width)),
+                    (left, right) => rows.push(split_row(left, right, width, theme)),
                 }
             }
         }
@@ -2465,7 +2610,7 @@ fn review_rows(
                 if index == review.position() && focused_card == Some(card) {
                     for row in &mut rows[start..] {
                         row.focus = true;
-                        row.background = SELECTED;
+                        row.background = theme.selected;
                     }
                 }
                 card += 1;
@@ -2474,9 +2619,9 @@ fn review_rows(
                 for thread in comments {
                     let start = rows.len();
                     if resolved.contains(&thread.root.id) {
-                        append_resolved(&mut rows, thread);
+                        append_resolved(&mut rows, thread, theme);
                     } else {
-                        append_thread(&mut rows, thread, width, None);
+                        append_thread(&mut rows, thread, width, None, theme);
                     }
                     focus(&mut rows, start);
                 }
@@ -2495,6 +2640,7 @@ fn review_rows(
                         width,
                         true,
                         false,
+                        theme,
                     );
                     focus(&mut rows, start);
                 }
@@ -2503,9 +2649,13 @@ fn review_rows(
     }
     if review.show_comments && !unmatched.is_empty() {
         if !lines.is_empty() {
-            rows.push(ViewRow::text("", BACKGROUND, MUTED));
+            rows.push(ViewRow::text("", theme.background, theme.muted));
         }
-        rows.push(ViewRow::text(" Threads outside this diff", PANEL, MUTED));
+        rows.push(ViewRow::text(
+            " Threads outside this diff",
+            theme.panel,
+            theme.muted,
+        ));
         for thread in unmatched {
             let label = if thread.root.line.is_none() {
                 "outdated"
@@ -2513,14 +2663,18 @@ fn review_rows(
                 "outside displayed diff"
             };
             if resolved.contains(&thread.root.id) {
-                append_resolved(&mut rows, thread);
+                append_resolved(&mut rows, thread, theme);
             } else {
-                append_thread(&mut rows, thread, width, Some(label));
+                append_thread(&mut rows, thread, width, Some(label), theme);
             }
         }
     }
     if review.show_comments && !unmatched_drafts.is_empty() {
-        rows.push(ViewRow::text(" Drafts outside this diff", PANEL, MUTED));
+        rows.push(ViewRow::text(
+            " Drafts outside this diff",
+            theme.panel,
+            theme.muted,
+        ));
         for draft in unmatched_drafts {
             append_card(
                 &mut rows,
@@ -2533,6 +2687,7 @@ fn review_rows(
                 width,
                 true,
                 false,
+                theme,
             );
         }
     }
@@ -2549,9 +2704,6 @@ struct RowState {
     /// Search matches as source columns, in the same form as `mark`.
     matches: Vec<(u32, u32)>,
 }
-
-const MARK: Color = Color::Rgb(96, 76, 24);
-const SEARCH_MATCH: Color = Color::Rgb(38, 79, 120);
 
 fn mark_for(marks: &[prpr::model::Mark], path: &str, line: &DiffLine) -> Option<(u32, u32)> {
     marks
@@ -2639,23 +2791,24 @@ fn code_row(
     horizontal: u16,
     digits: usize,
     gutter_numbers: Gutter,
+    theme: &Theme,
 ) -> ViewRow {
     let background = match (line.kind, state.selected) {
-        (LineKind::Addition, true) => SELECTED_ADDITION,
-        (LineKind::Deletion, true) => SELECTED_DELETION,
-        (_, true) => SELECTED,
-        (LineKind::Addition, false) => ADDITION,
-        (LineKind::Deletion, false) => DELETION,
-        (LineKind::Hunk, false) => PANEL,
-        _ => BACKGROUND,
+        (LineKind::Addition, true) => theme.selected_addition,
+        (LineKind::Deletion, true) => theme.selected_deletion,
+        (_, true) => theme.selected,
+        (LineKind::Addition, false) => theme.addition,
+        (LineKind::Deletion, false) => theme.deletion,
+        (LineKind::Hunk, false) => theme.panel,
+        _ => theme.background,
     };
     let gutter = Style::default()
         .fg(if state.cursor {
-            ACCENT
+            theme.accent
         } else if state.selected {
-            TEXT
+            theme.text
         } else {
-            MUTED
+            theme.muted
         })
         .bg(background);
     if matches!(line.kind, LineKind::Hunk | LineKind::Meta) {
@@ -2678,9 +2831,9 @@ fn code_row(
                 Span::styled(
                     line.text.clone(),
                     Style::default().fg(if line.kind == LineKind::Hunk {
-                        MUTED
+                        theme.muted
                     } else {
-                        TEXT
+                        theme.text
                     }),
                 ),
             ]),
@@ -2698,9 +2851,9 @@ fn code_row(
         _ => " ",
     };
     let sign_color = match line.kind {
-        LineKind::Addition => GREEN,
-        LineKind::Deletion => RED,
-        _ => MUTED,
+        LineKind::Addition => theme.positive,
+        LineKind::Deletion => theme.negative,
+        _ => theme.muted,
     };
     let marker = if state.cursor {
         "›"
@@ -2734,16 +2887,20 @@ fn code_row(
         Span::styled(format!("{sign} "), Style::default().fg(sign_color)),
     ];
     let source = line.text.get(1..).unwrap_or_default();
-    let mut syntax = syntax_spans(&code, &file.filename);
+    let mut syntax = syntax_spans(&code, &file.filename, theme);
     for columns in state.matches {
         syntax = highlight_spans(
             syntax,
             display_range(source, columns, horizontal),
-            SEARCH_MATCH,
+            theme.search_match,
         );
     }
     spans.extend(match state.mark {
-        Some(columns) => highlight_spans(syntax, display_range(source, columns, horizontal), MARK),
+        Some(columns) => highlight_spans(
+            syntax,
+            display_range(source, columns, horizontal),
+            theme.mark,
+        ),
         None => syntax,
     });
     ViewRow {
@@ -2848,7 +3005,7 @@ fn fit_spans(spans: Vec<Span<'static>>, width: usize, background: Color) -> Vec<
     fitted
 }
 
-fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16) -> ViewRow {
+fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16, theme: &Theme) -> ViewRow {
     let content = usize::from(width.saturating_sub(1));
     let halves = [content / 2, content - content / 2];
     let mut spans = Vec::new();
@@ -2857,7 +3014,7 @@ fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16) -> ViewR
         if side == 1 {
             spans.push(Span::styled(
                 "│",
-                Style::default().fg(BORDER).bg(BACKGROUND),
+                Style::default().fg(theme.border).bg(theme.background),
             ));
         }
         let (line, background) = match row {
@@ -2865,7 +3022,7 @@ fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16) -> ViewR
                 sources[side] = row.source;
                 (row.line, row.background)
             }
-            None => (Line::default(), BACKGROUND),
+            None => (Line::default(), theme.background),
         };
         spans.extend(fit_spans(line.spans, halves[side], background));
     }
@@ -2873,12 +3030,12 @@ fn split_row(left: Option<ViewRow>, right: Option<ViewRow>, width: u16) -> ViewR
         line: Line::from(spans),
         source: sources[0].or(sources[1]),
         alt_source: sources[1].filter(|_| sources[0].is_some()),
-        background: BACKGROUND,
+        background: theme.background,
         focus: false,
     }
 }
 
-fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
+fn syntax_spans(code: &str, filename: &str, theme: &Theme) -> Vec<Span<'static>> {
     let extension = filename.rsplit('.').next().unwrap_or("");
     if !matches!(
         extension,
@@ -2901,7 +3058,10 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
             | "yml"
             | "sh"
     ) {
-        return vec![Span::styled(code.to_owned(), Style::default().fg(TEXT))];
+        return vec![Span::styled(
+            code.to_owned(),
+            Style::default().fg(theme.text),
+        )];
     }
     let mut spans = Vec::new();
     let mut rest = code;
@@ -2910,7 +3070,7 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
             || (rest.starts_with('#')
                 && matches!(extension, "py" | "rb" | "toml" | "yaml" | "yml" | "sh"))
         {
-            (rest.len(), MUTED)
+            (rest.len(), theme.muted)
         } else if first == '"' || (first == '\'' && rest[first.len_utf8()..].contains('\'')) {
             let mut escaped = false;
             let mut end = first.len_utf8();
@@ -2921,7 +3081,7 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
                 }
                 escaped = !escaped && character == '\\';
             }
-            (end, Color::Rgb(178, 194, 142))
+            (end, theme.syntax.string)
         } else if first.is_alphanumeric() || first == '_' {
             let end = rest
                 .char_indices()
@@ -2929,7 +3089,7 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
                 .map_or(rest.len(), |(index, _)| index);
             let word = &rest[..end];
             let color = if first.is_ascii_digit() {
-                Color::Rgb(209, 164, 118)
+                theme.syntax.number
             } else if matches!(
                 word,
                 "pub"
@@ -2978,17 +3138,17 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
                     | "type"
                     | "interface"
             ) {
-                Color::Rgb(186, 164, 202)
+                theme.syntax.keyword
             } else if first.is_uppercase() {
-                Color::Rgb(143, 185, 188)
+                theme.syntax.r#type
             } else if rest[end..].trim_start().starts_with(['(', '!']) {
-                Color::Rgb(214, 192, 150)
+                theme.syntax.function
             } else {
-                TEXT
+                theme.text
             };
             (end, color)
         } else {
-            (first.len_utf8(), TEXT)
+            (first.len_utf8(), theme.text)
         };
         spans.push(Span::styled(
             rest[..length].to_owned(),
@@ -2999,7 +3159,7 @@ fn syntax_spans(code: &str, filename: &str) -> Vec<Span<'static>> {
     spans
 }
 
-fn append_resolved(rows: &mut Vec<ViewRow>, thread: &Thread<'_>) {
+fn append_resolved(rows: &mut Vec<ViewRow>, thread: &Thread<'_>, theme: &Theme) {
     let replies = match thread.replies.len() {
         0 => String::new(),
         1 => " · 1 reply".into(),
@@ -3007,12 +3167,18 @@ fn append_resolved(rows: &mut Vec<ViewRow>, thread: &Thread<'_>) {
     };
     rows.push(ViewRow::text(
         format!("  ✓ resolved · {}{replies}", thread.root.author),
-        COMMENT,
-        MUTED,
+        theme.comment,
+        theme.muted,
     ));
 }
 
-fn append_thread(rows: &mut Vec<ViewRow>, thread: &Thread<'_>, width: u16, location: Option<&str>) {
+fn append_thread(
+    rows: &mut Vec<ViewRow>,
+    thread: &Thread<'_>,
+    width: u16,
+    location: Option<&str>,
+    theme: &Theme,
+) {
     let anchor = thread.anchor().map_or_else(
         || {
             format!(
@@ -3053,6 +3219,7 @@ fn append_thread(rows: &mut Vec<ViewRow>, thread: &Thread<'_>, width: u16, locat
         width,
         false,
         !thread.replies.is_empty(),
+        theme,
     );
     for (index, reply) in thread.replies.iter().enumerate() {
         append_card(
@@ -3062,6 +3229,7 @@ fn append_thread(rows: &mut Vec<ViewRow>, thread: &Thread<'_>, width: u16, locat
             width,
             false,
             index + 1 < thread.replies.len(),
+            theme,
         );
     }
 }
@@ -3073,9 +3241,14 @@ fn append_card(
     width: u16,
     draft: bool,
     continues: bool,
+    theme: &Theme,
 ) {
-    let background = if draft { DRAFT } else { COMMENT };
-    let accent = if draft { ACCENT } else { COMMENT_ACCENT };
+    let background = if draft { theme.draft } else { theme.comment };
+    let accent = if draft {
+        theme.accent
+    } else {
+        theme.comment_accent
+    };
     let available = usize::from(width).saturating_sub(5).max(1);
     rows.push(ViewRow::text(
         format!("  ╭ {}", truncate(title, available)),
@@ -3084,7 +3257,7 @@ fn append_card(
     ));
     let wrapped = wrap_comment(body, available);
     for line in wrapped.iter().take(6) {
-        rows.push(ViewRow::text(format!("  │ {line}"), background, TEXT));
+        rows.push(ViewRow::text(format!("  │ {line}"), background, theme.text));
     }
     if wrapped.len() > 6 {
         rows.push(ViewRow::text(
@@ -3094,7 +3267,7 @@ fn append_card(
                 "  │ … open full thread"
             },
             background,
-            MUTED,
+            theme.muted,
         ));
     }
     rows.push(ViewRow::text(
@@ -3219,6 +3392,7 @@ struct CommentEditor<'a> {
 
 /// Describes the commented lines: path, range and side, then the code itself, quoted.
 fn anchor_context(app: &App, anchor: &prpr::model::DraftComment, width: u16) -> Vec<Line<'static>> {
+    let theme = &app.settings.theme;
     let side = match anchor.side {
         Side::Left => "old code",
         Side::Right => "new code",
@@ -3228,9 +3402,9 @@ fn anchor_context(app: &App, anchor: &prpr::model::DraftComment, width: u16) -> 
     let mut lines = vec![Line::from(vec![
         Span::styled(
             path_tail(&anchor.path, room),
-            Style::default().fg(ACCENT).bold(),
+            Style::default().fg(theme.accent).bold(),
         ),
-        Span::styled(suffix, Style::default().fg(MUTED)),
+        Span::styled(suffix, Style::default().fg(theme.muted)),
     ])];
     let Some(review) = app.review.as_ref() else {
         return lines;
@@ -3259,9 +3433,9 @@ fn anchor_context(app: &App, anchor: &prpr::model::DraftComment, width: u16) -> 
     const SHOWN: usize = 4;
     for row in quoted.iter().take(SHOWN) {
         let (sign, color) = match row.kind {
-            LineKind::Addition => ("+", GREEN),
-            LineKind::Deletion => ("-", RED),
-            _ => (" ", TEXT),
+            LineKind::Addition => ("+", theme.positive),
+            LineKind::Deletion => ("-", theme.negative),
+            _ => (" ", theme.text),
         };
         let number = row
             .new_line
@@ -3269,8 +3443,11 @@ fn anchor_context(app: &App, anchor: &prpr::model::DraftComment, width: u16) -> 
             .map_or_else(String::new, |line| line.to_string());
         let code = row.text.get(1..).unwrap_or_default().replace('\t', "    ");
         lines.push(Line::from(vec![
-            Span::styled("▎", Style::default().fg(BORDER)),
-            Span::styled(format!("{number:>5} {sign} "), Style::default().fg(MUTED)),
+            Span::styled("▎", Style::default().fg(theme.border)),
+            Span::styled(
+                format!("{number:>5} {sign} "),
+                Style::default().fg(theme.muted),
+            ),
             Span::styled(
                 truncate(&code, usize::from(width.saturating_sub(20))),
                 Style::default().fg(color),
@@ -3280,21 +3457,21 @@ fn anchor_context(app: &App, anchor: &prpr::model::DraftComment, width: u16) -> 
     if quoted.len() > SHOWN {
         lines.push(Line::from(Span::styled(
             format!("▎      … {} more lines", quoted.len() - SHOWN),
-            Style::default().fg(MUTED),
+            Style::default().fg(theme.muted),
         )));
     }
     lines
 }
 
 /// Lays out a comment editor: what is being commented on, a bordered composer with a placeholder, and its keys.
-fn draw_comment_editor(frame: &mut Frame, editor: CommentEditor<'_>) {
+fn draw_comment_editor(frame: &mut Frame, editor: CommentEditor<'_>, theme: &Theme) {
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(100);
     let text_width = usize::from(width.saturating_sub(6));
     let (rows, _) = wrap_input(&editor.input.text, editor.input.cursor, text_width.max(1));
     let composer = (rows.len() as u16).clamp(5, 14) + 2;
     let height = editor.target.len() as u16 + composer + 5;
-    let inner = popup(frame, editor.title.into(), width, height);
+    let inner = popup(frame, editor.title.into(), width, height, theme);
     let [target, _, field, hint] = Layout::vertical([
         Constraint::Length(editor.target.len() as u16),
         Constraint::Length(1),
@@ -3305,7 +3482,7 @@ fn draw_comment_editor(frame: &mut Frame, editor: CommentEditor<'_>) {
     frame.render_widget(Paragraph::new(editor.target), target);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme.accent))
         .padding(Padding::horizontal(1));
     let text = block.inner(field);
     frame.render_widget(block, field);
@@ -3313,7 +3490,7 @@ fn draw_comment_editor(frame: &mut Frame, editor: CommentEditor<'_>) {
         frame.render_widget(
             Paragraph::new(editor.placeholder)
                 .wrap(Wrap { trim: false })
-                .style(Style::default().fg(MUTED)),
+                .style(Style::default().fg(theme.muted)),
             text,
         );
         if text.width > 0 && text.height > 0 {
@@ -3323,7 +3500,7 @@ fn draw_comment_editor(frame: &mut Frame, editor: CommentEditor<'_>) {
         draw_input(frame, editor.input, text);
     }
     frame.render_widget(
-        Paragraph::new(format!(" {}", editor.hint)).style(Style::default().fg(MUTED)),
+        Paragraph::new(format!(" {}", editor.hint)).style(Style::default().fg(theme.muted)),
         hint,
     );
 }
@@ -3349,6 +3526,7 @@ fn path_tail(path: &str, width: usize) -> String {
 
 /// Draws a Helix-style picker: a query line and result list beside a diff preview of the selected item.
 fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput, selected: usize) {
+    let theme = &app.settings.theme;
     let Some(review) = app.review.as_ref() else {
         return;
     };
@@ -3361,6 +3539,7 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
         },
         area.width.saturating_sub(4).min(160),
         area.height.saturating_sub(2),
+        theme,
     );
     let items = review.picker_items(kind, &input.text);
     let selected = selected.min(items.len().saturating_sub(1));
@@ -3385,13 +3564,13 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
     ])
     .areas(prompt);
     frame.render_widget(
-        Paragraph::new(count).style(Style::default().fg(MUTED)),
+        Paragraph::new(count).style(Style::default().fg(theme.muted)),
         counter,
     );
     let [marker, field] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(field);
     frame.render_widget(
-        Paragraph::new("> ").style(Style::default().fg(ACCENT)),
+        Paragraph::new("> ").style(Style::default().fg(theme.accent)),
         marker,
     );
     if input.text.is_empty() {
@@ -3400,7 +3579,7 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
                 PickerKind::Files => "Type part of a file name",
                 PickerKind::Global => "Type text to find in every file",
             })
-            .style(Style::default().fg(MUTED)),
+            .style(Style::default().fg(theme.muted)),
             field,
         );
         if field.width > 0 {
@@ -3410,7 +3589,8 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
         draw_input(frame, input, field);
     }
     frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(rule.width))).style(Style::default().fg(BORDER)),
+        Paragraph::new("─".repeat(usize::from(rule.width)))
+            .style(Style::default().fg(theme.border)),
         rule,
     );
     let height = usize::from(rows.height);
@@ -3424,19 +3604,19 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
         .map(|(index, item)| {
             let chosen = index == selected;
             let style = if chosen {
-                Style::default().fg(TEXT).bg(SELECTED)
+                Style::default().fg(theme.text).bg(theme.selected)
             } else {
-                Style::default().fg(TEXT)
+                Style::default().fg(theme.text)
             };
             let mut spans = vec![Span::styled(
                 if chosen { "› " } else { "  " },
-                style.fg(ACCENT),
+                style.fg(theme.accent),
             )];
             match item.line {
                 Some(line) => {
                     let location = format!("{}:{line} ", path_tail(&item.path, width / 2));
                     let rest = width.saturating_sub(Line::from(location.as_str()).width());
-                    spans.push(Span::styled(location, style.fg(MUTED)));
+                    spans.push(Span::styled(location, style.fg(theme.muted)));
                     spans.push(Span::styled(truncate(&item.text, rest), style));
                 }
                 None => spans.push(Span::styled(path_tail(&item.path, width), style)),
@@ -3446,7 +3626,7 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
         .collect::<Vec<_>>();
     if lines.is_empty() && !input.text.is_empty() {
         frame.render_widget(
-            Paragraph::new("No matches").style(Style::default().fg(MUTED)),
+            Paragraph::new("No matches").style(Style::default().fg(theme.muted)),
             rows,
         );
     } else {
@@ -3457,7 +3637,7 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
     };
     let block = Block::default()
         .borders(Borders::LEFT)
-        .border_style(Style::default().fg(BORDER))
+        .border_style(Style::default().fg(theme.border))
         .title(format!(
             " {} ",
             path_tail(&item.path, usize::from(preview.width).saturating_sub(4))
@@ -3475,24 +3655,24 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
         .take(height)
         .map(|(index, row)| {
             let color = match row.kind {
-                LineKind::Addition => GREEN,
-                LineKind::Deletion => RED,
-                LineKind::Hunk | LineKind::Meta => MUTED,
-                LineKind::Context => TEXT,
+                LineKind::Addition => theme.positive,
+                LineKind::Deletion => theme.negative,
+                LineKind::Hunk | LineKind::Meta => theme.muted,
+                LineKind::Context => theme.text,
             };
             let number = row
                 .new_line
                 .or(row.old_line)
                 .map_or_else(String::new, |line| line.to_string());
             let background = if index == item.position {
-                SELECTED
+                theme.selected
             } else {
-                PANEL
+                theme.panel
             };
             let text = row.text.replace('\t', "    ");
             let mut spans = vec![Span::styled(
                 format!("{number:>5} "),
-                Style::default().fg(MUTED).bg(background),
+                Style::default().fg(theme.muted).bg(background),
             )];
             let code = vec![Span::styled(
                 text,
@@ -3504,7 +3684,7 @@ fn draw_picker(frame: &mut Frame, app: &App, kind: PickerKind, input: &TextInput
                     |code, (from, to)| {
                         let source = row.text.get(1..).unwrap_or_default();
                         let (from, to) = display_range(source, (from as u32 + 1, to as u32), 0);
-                        highlight_spans(code, (from + 1, to + 1), SEARCH_MATCH)
+                        highlight_spans(code, (from + 1, to + 1), theme.search_match)
                     },
                 ),
                 None => code,
@@ -3550,11 +3730,11 @@ fn wrap_comment(text: &str, width: usize) -> Vec<String> {
     result
 }
 
-fn popup(frame: &mut Frame, title: String, width: u16, height: u16) -> Rect {
-    popup_block(frame, Block::bordered().title(title), width, height)
+fn popup(frame: &mut Frame, title: String, width: u16, height: u16, theme: &Theme) -> Rect {
+    popup_block(frame, Block::bordered().title(title), width, height, theme)
 }
 
-fn popup_block(frame: &mut Frame, block: Block, width: u16, height: u16) -> Rect {
+fn popup_block(frame: &mut Frame, block: Block, width: u16, height: u16, theme: &Theme) -> Rect {
     let area = frame.area();
     let width = width.min(area.width.saturating_sub(4));
     let height = height.min(area.height.saturating_sub(2));
@@ -3566,14 +3746,15 @@ fn popup_block(frame: &mut Frame, block: Block, width: u16, height: u16) -> Rect
     );
     frame.render_widget(Clear, rect);
     let block = block
-        .border_style(Style::default().fg(BORDER))
-        .style(Style::default().fg(TEXT).bg(PANEL));
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().fg(theme.text).bg(theme.panel));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     inner
 }
 
 fn draw_ai_review(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
+    let theme = &app.settings.theme;
     let status = app.review.as_ref().and_then(|review| {
         app.ai_reviews
             .get(&crate::app::ai_review_key(&review.data.pr))
@@ -3610,16 +3791,24 @@ fn draw_ai_review(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
             "No review has run for this PR head.".to_owned(),
         ),
     };
-    let inner = popup(frame, title, 110, frame.area().height.saturating_sub(4));
-    markdown(frame, &body, inner, scroll)
+    let inner = popup(
+        frame,
+        title,
+        110,
+        frame.area().height.saturating_sub(4),
+        theme,
+    );
+    markdown(frame, &body, inner, scroll, theme)
 }
 
 fn draw_description(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
+    let theme = &app.settings.theme;
     let inner = popup(
         frame,
         " PR description / j,k scroll / Esc closes ".into(),
         100,
         frame.area().height.saturating_sub(4),
+        theme,
     );
     let details = app
         .overview
@@ -3643,20 +3832,25 @@ fn draw_description(frame: &mut Frame, app: &App, scroll: u16) -> u16 {
             )
         },
     );
-    markdown(frame, &body, inner, scroll)
+    markdown(frame, &body, inner, scroll, theme)
 }
 
-fn status_style(status: inbox::Status) -> (&'static str, Style) {
+fn status_style(status: inbox::Status, theme: &Theme) -> (&'static str, Style) {
     match status {
-        inbox::Status::NeedsYou => ("●", Style::default().fg(ACCENT).bold()),
-        inbox::Status::Waiting => ("○", Style::default().fg(COMMENT_ACCENT)),
-        inbox::Status::Draft => ("✎", Style::default().fg(GREEN)),
-        inbox::Status::Resolved => ("✓", Style::default().fg(MUTED)),
-        inbox::Status::Outdated => ("~", Style::default().fg(MUTED)),
+        inbox::Status::NeedsYou => ("●", Style::default().fg(theme.accent).bold()),
+        inbox::Status::Waiting => ("○", Style::default().fg(theme.comment_accent)),
+        inbox::Status::Draft => ("✎", Style::default().fg(theme.positive)),
+        inbox::Status::Resolved => ("✓", Style::default().fg(theme.muted)),
+        inbox::Status::Outdated => ("~", Style::default().fg(theme.muted)),
     }
 }
 
-fn draw_comment_actions(frame: &mut Frame, choices: &[ActionChoice], selected: usize) {
+fn draw_comment_actions(
+    frame: &mut Frame,
+    choices: &[ActionChoice],
+    selected: usize,
+    theme: &Theme,
+) {
     let width = 64;
     let mut lines = Vec::new();
     let mut previous = None;
@@ -3666,44 +3860,53 @@ fn draw_comment_actions(frame: &mut Frame, choices: &[ActionChoice], selected: u
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            let (marker, style) = status_style(choice.item.status);
+            let (marker, style) = status_style(choice.item.status, theme);
             let room = usize::from(width).saturating_sub(8 + choice.item.author.len());
             lines.push(Line::from(vec![
                 Span::styled(format!(" {marker} "), style),
                 Span::styled(
                     format!("{}: ", choice.item.author),
-                    Style::default().fg(MUTED),
+                    Style::default().fg(theme.muted),
                 ),
                 Span::styled(
                     truncate(choice.item.body.lines().next().unwrap_or_default(), room),
-                    Style::default().fg(TEXT),
+                    Style::default().fg(theme.text),
                 ),
             ]));
         }
         let mut line = Line::from(vec![
-            Span::styled(format!("   {}  ", choice.key), Style::default().fg(ACCENT)),
-            Span::styled(choice.label.clone(), Style::default().fg(TEXT)),
+            Span::styled(
+                format!("   {}  ", choice.key),
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(choice.label.clone(), Style::default().fg(theme.text)),
         ]);
         if index == selected {
-            line = line.style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD));
+            line = line.style(
+                Style::default()
+                    .bg(theme.selected)
+                    .add_modifier(Modifier::BOLD),
+            );
         }
         lines.push(line);
     }
     lines.push(Line::default());
     lines.push(Line::styled(
         " Enter or the letter chooses · j/k move · Esc cancels",
-        Style::default().fg(MUTED),
+        Style::default().fg(theme.muted),
     ));
     let inner = popup(
         frame,
         " Comment actions ".into(),
         width,
         lines.len() as u16 + 2,
+        theme,
     );
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scroll: u16) {
+    let theme = &app.settings.theme;
     let items = app.comment_items();
     let open = items.iter().filter(|item| item.status.is_open()).count();
     let resolved = items
@@ -3715,7 +3918,13 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
         " Comments · {open} open · {resolved} resolved · showing {} ",
         if all { "all" } else { "unresolved" }
     );
-    let inner = popup(frame, title, 120, frame.area().height.saturating_sub(4));
+    let inner = popup(
+        frame,
+        title,
+        120,
+        frame.area().height.saturating_sub(4),
+        theme,
+    );
     let [list_area, _, detail_area, hint_area] = Layout::vertical([
         Constraint::Percentage(45),
         Constraint::Length(1),
@@ -3727,11 +3936,12 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
         Paragraph::new(
             " Enter actions · o jump · c reply / edit · x resolve / reopen · d delete · Tab all / unresolved · J/K scroll · Esc",
         )
-        .style(Style::default().fg(MUTED)),
+        .style(Style::default().fg(theme.muted)),
         hint_area,
     );
     frame.render_widget(
-        Paragraph::new("─".repeat(usize::from(inner.width))).style(Style::default().fg(BORDER)),
+        Paragraph::new("─".repeat(usize::from(inner.width)))
+            .style(Style::default().fg(theme.border)),
         Rect::new(inner.x, list_area.y + list_area.height, inner.width, 1),
     );
     if listed.is_empty() {
@@ -3741,7 +3951,7 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
             } else {
                 " Nothing left to answer. Tab shows resolved threads too."
             })
-            .style(Style::default().fg(MUTED)),
+            .style(Style::default().fg(theme.muted)),
             list_area,
         );
         return;
@@ -3755,10 +3965,10 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
             path = Some(&item.path);
             lines.push(Line::styled(
                 format!(" {}", item.path),
-                Style::default().fg(COMMENT_ACCENT).bold(),
+                Style::default().fg(theme.comment_accent).bold(),
             ));
         }
-        let (marker, style) = status_style(item.status);
+        let (marker, style) = status_style(item.status, theme);
         let replies = match item.replies {
             0 => String::new(),
             1 => " · 1 reply".into(),
@@ -3776,13 +3986,17 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
         let preview = truncate(item.body.lines().next().unwrap_or_default(), room);
         let mut line = Line::from(vec![
             Span::styled(head, style),
-            Span::styled(tail, Style::default().fg(MUTED)),
-            Span::styled(preview, Style::default().fg(TEXT)),
-            Span::styled(replies, Style::default().fg(MUTED)),
+            Span::styled(tail, Style::default().fg(theme.muted)),
+            Span::styled(preview, Style::default().fg(theme.text)),
+            Span::styled(replies, Style::default().fg(theme.muted)),
         ]);
         if index == selected {
             selected_line = lines.len();
-            line = line.style(Style::default().bg(SELECTED).add_modifier(Modifier::BOLD));
+            line = line.style(
+                Style::default()
+                    .bg(theme.selected)
+                    .add_modifier(Modifier::BOLD),
+            );
         }
         lines.push(line);
     }
@@ -3806,14 +4020,15 @@ fn draw_comments(frame: &mut Frame, app: &App, selected: usize, all: bool, scrol
 }
 
 fn comment_detail(app: &App, item: &inbox::Item, width: u16) -> Text<'static> {
+    let theme = &app.settings.theme;
     let review = app.review.as_ref().unwrap();
     let mut lines = Vec::new();
     let mut entry = |author: &str, kind: &str, body: &str| {
         lines.push(Line::from(vec![
-            Span::styled(author.to_owned(), Style::default().fg(ACCENT).bold()),
-            Span::styled(format!(" · {kind}"), Style::default().fg(MUTED)),
+            Span::styled(author.to_owned(), Style::default().fg(theme.accent).bold()),
+            Span::styled(format!(" · {kind}"), Style::default().fg(theme.muted)),
         ]));
-        lines.extend(markdown_text(body, width).lines);
+        lines.extend(markdown_text(body, width, theme).lines);
         lines.push(Line::default());
     };
     match item.target {
@@ -3850,9 +4065,16 @@ fn comment_detail(app: &App, item: &inbox::Item, width: u16) -> Text<'static> {
 }
 
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
+    let theme = &app.settings.theme;
     match dialog {
         Dialog::Palette { input, selected } => {
-            let inner = popup(frame, " Command palette · Esc closes ".into(), 92, 23);
+            let inner = popup(
+                frame,
+                " Command palette · Esc closes ".into(),
+                92,
+                23,
+                theme,
+            );
             let [search, _, choices, count, hint] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -3864,12 +4086,13 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             let [prompt, field] =
                 Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(search);
             frame.render_widget(
-                Paragraph::new("> ").style(Style::default().fg(ACCENT)),
+                Paragraph::new("> ").style(Style::default().fg(theme.accent)),
                 prompt,
             );
             if input.text.is_empty() {
                 frame.render_widget(
-                    Paragraph::new("Type to filter commands…").style(Style::default().fg(MUTED)),
+                    Paragraph::new("Type to filter commands…")
+                        .style(Style::default().fg(theme.muted)),
                     field,
                 );
                 if field.width > 0 && field.height > 0 {
@@ -3893,31 +4116,31 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                         Span::styled(
                             command.shortcut.clone(),
                             Style::default().fg(if command.disabled.is_some() {
-                                MUTED
+                                theme.muted
                             } else {
-                                ACCENT
+                                theme.accent
                             }),
                         ),
                     ]))
                     .style(Style::default().fg(
                         if command.disabled.is_some() {
-                            MUTED
+                            theme.muted
                         } else {
-                            TEXT
+                            theme.text
                         },
                     ))
                 })
                 .collect::<Vec<_>>();
             if items.is_empty() {
                 frame.render_widget(
-                    Paragraph::new("No matching commands.").style(Style::default().fg(MUTED)),
+                    Paragraph::new("No matching commands.").style(Style::default().fg(theme.muted)),
                     choices,
                 );
             } else {
                 let mut state = ListState::default().with_selected(Some(selected));
                 frame.render_stateful_widget(
                     List::new(items)
-                        .highlight_style(Style::default().bg(SELECTED))
+                        .highlight_style(Style::default().bg(theme.selected))
                         .highlight_symbol("› "),
                     choices,
                     &mut state,
@@ -3929,13 +4152,18 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                     commands.len(),
                     if commands.len() == 1 { "" } else { "s" }
                 ))
-                .style(Style::default().fg(MUTED)),
+                .style(Style::default().fg(theme.muted)),
                 count,
             );
             let reason = commands.get(selected).and_then(|command| command.disabled);
             frame.render_widget(
-                Paragraph::new(reason.unwrap_or("Esc closes · Ctrl-u clears the search"))
-                    .style(Style::default().fg(if reason.is_some() { ACCENT } else { MUTED })),
+                Paragraph::new(reason.unwrap_or("Esc closes · Ctrl-u clears the search")).style(
+                    Style::default().fg(if reason.is_some() {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    }),
+                ),
                 hint,
             );
         }
@@ -3946,6 +4174,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Explanation agent / Enter saves / Esc cancels ".into(),
                 80,
                 19,
+                theme,
             );
             let roomy = inner.height >= 14;
             let [intro, choices, details, footer] = Layout::vertical([
@@ -3957,7 +4186,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             .areas(inner);
             frame.render_widget(
                 Paragraph::new("Choose the agent used to explain PRs.")
-                    .style(Style::default().fg(TEXT)),
+                    .style(Style::default().fg(theme.text)),
                 intro,
             );
             let items = [
@@ -3981,12 +4210,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                             ""
                         }
                     ),
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(theme.accent),
                 ))];
                 if roomy {
                     lines.push(Line::from(Span::styled(
                         description,
-                        Style::default().fg(MUTED),
+                        Style::default().fg(theme.muted),
                     )));
                 }
                 ListItem::new(lines)
@@ -3995,7 +4224,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             let mut state = ListState::default().with_selected(Some(*selected));
             frame.render_stateful_widget(
                 List::new(items)
-                    .highlight_style(Style::default().bg(SELECTED))
+                    .highlight_style(Style::default().bg(theme.selected))
                     .highlight_symbol("› "),
                 choices,
                 &mut state,
@@ -4019,11 +4248,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 }
             }
             frame.render_widget(
-                Paragraph::new(text).style(Style::default().fg(MUTED)),
+                Paragraph::new(text).style(Style::default().fg(theme.muted)),
                 details,
             );
             frame.render_widget(
-                Paragraph::new("Enter saves · Esc cancels").style(Style::default().fg(ACCENT)),
+                Paragraph::new("Enter saves · Esc cancels")
+                    .style(Style::default().fg(theme.accent)),
                 footer,
             );
         }
@@ -4033,6 +4263,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Open pull request / Enter opens / Esc cancels ".into(),
                 64,
                 7,
+                theme,
             );
             let [label, editor] =
                 Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
@@ -4041,7 +4272,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                     "Repository: {}\nPR number:",
                     app.repo.as_deref().unwrap_or("No repository selected")
                 ))
-                .style(Style::default().fg(MUTED)),
+                .style(Style::default().fg(theme.muted)),
                 label,
             );
             draw_input(frame, input, editor);
@@ -4052,6 +4283,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Operation details / j,k scroll / Esc closes ".into(),
                 110,
                 frame.area().height.saturating_sub(4),
+                theme,
             );
             frame.render_widget(
                 Paragraph::new(app.status.as_str())
@@ -4066,6 +4298,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " PR conversation and reviews / j,k scroll / Esc closes ".into(),
                 110,
                 frame.area().height.saturating_sub(4),
+                theme,
             );
             frame.render_widget(
                 Paragraph::new(text.as_str())
@@ -4080,6 +4313,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Resolve previous submission / Esc cancels ".into(),
                 100,
                 20,
+                theme,
             );
             let body = format!(
                 "The previous submission may already have reached GitHub.\n\nAction: {}\nCommit: {}\nInline comments: {}\nSummary: {}\n\nBefore choosing, inspect published reviews with V and comments with T\n(close this dialog with Esc to do so).\n\nIf you verified it was published: y clears matching local drafts.\nIf you verified it was NOT published: n enables a new submission.\n\nNeither choice posts anything to GitHub.",
@@ -4096,6 +4330,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Keyboard guide / j,k scroll / Esc closes ".into(),
                 84,
                 32,
+                theme,
             );
             let mut text = String::from("NORMAL-VIEW SHORTCUTS\n\n");
             for (scope, title) in keybindings::HELP_GROUPS {
@@ -4115,7 +4350,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             text.push_str("DIALOG CONTROLS (fixed)\n  Esc              Close / cancel\n  Ctrl-s           Save or preview review\n  Enter            Send an AI chat question\n  Shift/Alt-Enter  Newline in AI chat (also Ctrl-j)\n  Ctrl-h           Backspace in text editors\n  Up/Down          Select command or dialog item\n  Ctrl-n/Ctrl-p    Select a command in the palette\n  Ctrl-u           Clear palette search\n  Enter            Run selected command or confirm preview\n  j/k, Ctrl-d/u    Scroll read-only dialogs\n\n  Ctrl-c always exits immediately.\n\nConfigure shortcuts in the [keybindings] section of your config.\nUse --print-keybindings to inspect effective action names and keys.\n\nGitHub review submission still requires its final confirmation.\nLocal notes and agent replies stay on this computer.");
             frame.render_widget(
                 Paragraph::new(text)
-                    .style(Style::default().fg(TEXT))
+                    .style(Style::default().fg(theme.text))
                     .wrap(Wrap { trim: false })
                     .scroll((*scroll, 0)),
                 inner,
@@ -4134,7 +4369,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
         } => draw_comments(frame, app, *selected, *all, *scroll),
         Dialog::CommentActions {
             choices, selected, ..
-        } => draw_comment_actions(frame, choices, *selected),
+        } => draw_comment_actions(frame, choices, *selected, theme),
         Dialog::Note {
             anchor,
             reply_to,
@@ -4152,6 +4387,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 hint: "Ctrl-s save note · Esc discard",
                 input,
             },
+            theme,
         ),
         Dialog::Compose {
             draft,
@@ -4170,6 +4406,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 hint: "Ctrl-s save draft · Esc discard · s submits the review later",
                 input,
             },
+            theme,
         ),
         Dialog::Picker {
             kind,
@@ -4183,17 +4420,18 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 target: vec![
                     Line::from(Span::styled(
                         format!("{}#{} · conversation", id.repo, id.number),
-                        Style::default().fg(ACCENT).bold(),
+                        Style::default().fg(theme.accent).bold(),
                     )),
                     Line::from(Span::styled(
                         "A normal comment below the PR description, not attached to any line.",
-                        Style::default().fg(MUTED),
+                        Style::default().fg(theme.muted),
                     )),
                 ],
                 placeholder: "Write the comment here (Markdown). Esc keeps it as a draft while you check other files.",
                 hint: "Ctrl-s preview before posting · Esc keep draft",
                 input,
             },
+            theme,
         ),
         Dialog::ConversationPreview { id, body, scroll } => {
             let inner = popup(
@@ -4201,11 +4439,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Post to conversation / Enter posts / Esc edits / j,k scroll ".into(),
                 100,
                 frame.area().height.saturating_sub(4),
+                theme,
             );
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Comment on {}#{}", id.repo, id.number),
-                    Style::default().fg(ACCENT).bold(),
+                    Style::default().fg(theme.accent).bold(),
                 )),
                 Line::from("Posts immediately to the PR conversation, outside any review."),
                 Line::from(""),
@@ -4215,7 +4454,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "OFFLINE DEMO: nothing will be posted.",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 )));
             }
             frame.render_widget(
@@ -4231,11 +4470,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Ready for review / Enter confirms / Esc cancels ".into(),
                 72,
                 8,
+                theme,
             );
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Mark {}#{} ready for review?", id.repo, id.number),
-                    Style::default().fg(ACCENT).bold(),
+                    Style::default().fg(theme.accent).bold(),
                 )),
                 Line::from(
                     "GitHub takes the PR out of draft and notifies its requested reviewers.",
@@ -4244,7 +4484,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             if app.demo {
                 lines.push(Line::from(Span::styled(
                     "OFFLINE DEMO: nothing will be sent.",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 )));
             }
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -4276,14 +4516,15 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                     target: vec![
                         Line::from(Span::styled(
                             format!("{location} · thread by {author}"),
-                            Style::default().fg(ACCENT).bold(),
+                            Style::default().fg(theme.accent).bold(),
                         )),
-                        Line::from(Span::styled(quote, Style::default().fg(MUTED))),
+                        Line::from(Span::styled(quote, Style::default().fg(theme.muted))),
                     ],
                     placeholder: "Write the reply here (Markdown). Esc keeps it as a draft.",
                     hint: "Ctrl-s preview before posting · Esc keep draft",
                     input,
                 },
+                theme,
             )
         }
         Dialog::ReplyPreview {
@@ -4297,11 +4538,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Post reply / Enter posts / Esc edits / j,k scroll ".into(),
                 100,
                 frame.area().height.saturating_sub(4),
+                theme,
             );
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Reply to {author}'s review thread"),
-                    Style::default().fg(ACCENT).bold(),
+                    Style::default().fg(theme.accent).bold(),
                 )),
                 Line::from("Posts immediately to GitHub, outside any pending review."),
                 Line::from(""),
@@ -4311,7 +4553,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "OFFLINE DEMO: nothing will be posted.",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 )));
             }
             frame.render_widget(
@@ -4327,6 +4569,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Review summary / Tab changes action / Ctrl-s previews / Esc cancel ".into(),
                 100,
                 18,
+                theme,
             );
             let [kind, editor] =
                 Layout::vertical([Constraint::Length(3), Constraint::Min(2)]).areas(inner);
@@ -4334,7 +4577,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 Paragraph::new(vec![
                     Line::from(Span::styled(
                         format!("Action: {}", event.as_str()),
-                        Style::default().fg(ACCENT).bold(),
+                        Style::default().fg(theme.accent).bold(),
                     )),
                     Line::from(
                         "Write a summary below. Comments stay local until final confirmation.",
@@ -4355,6 +4598,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                 " Final preview / Enter submits to GitHub / Esc cancels / j,k scroll ".into(),
                 110,
                 frame.area().height.saturating_sub(4),
+                theme,
             );
             let mut lines = vec![
                 Line::from(Span::styled(
@@ -4364,7 +4608,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
                         review.data.pr.id.repo,
                         review.data.pr.id.number
                     ),
-                    Style::default().fg(ACCENT).bold(),
+                    Style::default().fg(theme.accent).bold(),
                 )),
                 Line::from(format!("Commit: {}", review.data.pr.head_sha)),
                 Line::from(""),
@@ -4376,7 +4620,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             for draft in &review.drafts {
                 lines.push(Line::from(Span::styled(
                     format!("{}:{} {:?}", draft.path, draft.line_label(), draft.side),
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(theme.accent),
                 )));
                 lines.extend(draft.body.lines().map(|s| Line::from(s.to_owned())));
                 lines.push(Line::from(""));
@@ -4384,7 +4628,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             if app.demo {
                 lines.push(Line::from(Span::styled(
                     "OFFLINE DEMO: nothing will be posted.",
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.warning),
                 )));
             }
             frame.render_widget(
@@ -4395,7 +4639,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog) {
             );
         }
         Dialog::Quit => {
-            let inner = popup(frame, " Leave review? ".into(), 66, 7);
+            let inner = popup(frame, " Leave review? ".into(), 66, 7, theme);
             frame.render_widget(Paragraph::new("Draft comments are saved locally for this revision.\n\nEnter or q exits. Esc resumes reviewing.").wrap(Wrap { trim: false }), inner);
         }
     }
@@ -4491,9 +4735,9 @@ mod tests {
             })
             .expect("the matched line must be visible");
         for offset in 0..7 {
-            assert_eq!(buffer[(x + offset, y)].bg, SEARCH_MATCH);
+            assert_eq!(buffer[(x + offset, y)].bg, Theme::default().search_match);
         }
-        assert_ne!(buffer[(x + 7, y)].bg, SEARCH_MATCH);
+        assert_ne!(buffer[(x + 7, y)].bg, Theme::default().search_match);
     }
 
     #[test]
@@ -4589,6 +4833,7 @@ mod tests {
             80,
             true,
             false,
+            &Theme::default(),
         );
         let paired = rows
             .iter()
@@ -4694,8 +4939,8 @@ mod tests {
         });
         let review = app.review.as_ref().unwrap();
 
-        let cut = review_rows(review, &HashSet::new(), 60, false, false);
-        let rows = review_rows(review, &HashSet::new(), 60, false, true);
+        let cut = review_rows(review, &HashSet::new(), 60, false, false, &Theme::default());
+        let rows = review_rows(review, &HashSet::new(), 60, false, true, &Theme::default());
         assert_eq!(rows.len(), cut.len() + 2, "the long line takes three rows");
         let first = rows.iter().position(|row| row.source == Some(2)).unwrap();
         let wrapped = &rows[first..first + 3];
@@ -4716,11 +4961,11 @@ mod tests {
                 .line
                 .spans
                 .iter()
-                .any(|span| span.style.bg == Some(MARK)),
+                .any(|span| span.style.bg == Some(Theme::default().mark)),
             "the highlight continues onto wrapped rows"
         );
 
-        let split = review_rows(review, &HashSet::new(), 80, true, true);
+        let split = review_rows(review, &HashSet::new(), 80, true, true, &Theme::default());
         let first = split.iter().position(|row| row.source == Some(2)).unwrap();
         assert_eq!(split[first].alt_source, Some(3));
         assert!(row_text(&split[first]).contains("short"));
@@ -4747,11 +4992,11 @@ mod tests {
         let spans = highlight_spans(
             vec![Span::raw("let "), Span::raw("value = 1;")],
             (4, 9),
-            MARK,
+            Theme::default().mark,
         );
         let marked = spans
             .iter()
-            .filter(|span| span.style.bg == Some(MARK))
+            .filter(|span| span.style.bg == Some(Theme::default().mark))
             .map(|span| span.content.as_ref())
             .collect::<String>();
         assert_eq!(marked, "value");
@@ -4853,7 +5098,8 @@ mod tests {
                 .find(|&y| {
                     (0..buffer.area.width).any(|x| {
                         let cell = &buffer[(x, y)];
-                        cell.symbol() == "›" || (cell.symbol() == "╭" && cell.bg == SELECTED)
+                        cell.symbol() == "›"
+                            || (cell.symbol() == "╭" && cell.bg == Theme::default().selected)
                     })
                 })
                 .unwrap()
@@ -4884,7 +5130,7 @@ mod tests {
         app.loaded(demo_data()).unwrap();
         app.execute_binding("next_comment").unwrap();
         let review = app.review.as_ref().unwrap();
-        let rows = review_rows(review, &HashSet::new(), 80, false, false);
+        let rows = review_rows(review, &HashSet::new(), 80, false, false, &Theme::default());
         let line = rows
             .iter()
             .find(|row| row.source == Some(review.position()))
@@ -4892,7 +5138,11 @@ mod tests {
         assert!(!row_text(line).starts_with('›'), "{}", row_text(line));
         let focused = rows.iter().filter(|row| row.focus).collect::<Vec<_>>();
         assert!(row_text(focused[0]).contains("sam · 1 reply"));
-        assert!(focused.iter().all(|row| row.background == SELECTED));
+        assert!(
+            focused
+                .iter()
+                .all(|row| row.background == Theme::default().selected)
+        );
         assert!(
             focused
                 .iter()
@@ -4907,9 +5157,23 @@ mod tests {
         app.loaded(demo_data()).unwrap();
         let review = app.review.as_ref().unwrap();
         let text = |rows: &[ViewRow]| rows.iter().map(row_text).collect::<Vec<_>>().join("\n");
-        let open = text(&review_rows(review, &HashSet::new(), 80, false, false));
+        let open = text(&review_rows(
+            review,
+            &HashSet::new(),
+            80,
+            false,
+            false,
+            &Theme::default(),
+        ));
         assert!(open.contains("account for time spent"), "{open}");
-        let collapsed = text(&review_rows(review, &HashSet::from([1]), 80, false, false));
+        let collapsed = text(&review_rows(
+            review,
+            &HashSet::from([1]),
+            80,
+            false,
+            false,
+            &Theme::default(),
+        ));
         assert!(!collapsed.contains("account for time spent"), "{collapsed}");
         assert!(
             collapsed.contains("✓ resolved · sam · 1 reply"),
@@ -4981,7 +5245,7 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let highlighted_y = (5..12)
                 .find(|&y| {
-                    buffer[(0, y)].bg == SELECTED
+                    buffer[(0, y)].bg == Theme::default().selected
                         && buffer[(0, y)].modifier.contains(Modifier::BOLD)
                 })
                 .expect("selected sidebar item must be highlighted");
@@ -5147,7 +5411,14 @@ mod tests {
             .unwrap();
         review.positions[0] = selected;
         for width in [32, 57, 89] {
-            let rows = review_rows(review, &HashSet::new(), width, false, false);
+            let rows = review_rows(
+                review,
+                &HashSet::new(),
+                width,
+                false,
+                false,
+                &Theme::default(),
+            );
             assert_eq!(
                 rows.iter().filter(|row| row.source.is_some()).count(),
                 review.current_lines().len()
@@ -5182,7 +5453,7 @@ mod tests {
         }
         let expected = review.anchor();
         review.show_comments = false;
-        let rows = review_rows(review, &HashSet::new(), 57, false, false);
+        let rows = review_rows(review, &HashSet::new(), 57, false, false, &Theme::default());
         assert!(!rows.iter().any(|row| row_text(row).contains("sam")));
         assert!(!rows.iter().any(|row| row_text(row).contains("draft ·")));
         assert_eq!(review.anchor(), expected);
@@ -5210,7 +5481,7 @@ mod tests {
             start_side: None,
             in_reply_to_id: None,
         }];
-        let rows = review_rows(review, &HashSet::new(), 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false, &Theme::default());
         let last_source = rows.iter().rposition(|row| row.source.is_some()).unwrap();
         let outdated = rows
             .iter()
@@ -5220,7 +5491,7 @@ mod tests {
         assert!(rows[outdated].source.is_none());
         review.data.files[0].patch = None;
         review.lines[0].clear();
-        let rows = review_rows(review, &HashSet::new(), 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false, &Theme::default());
         assert!(
             rows.iter()
                 .any(|row| row_text(row).contains("Historical discussion"))
@@ -5237,7 +5508,15 @@ mod tests {
     fn long_comment_cards_wrap_and_offer_full_text_access() {
         let mut rows = Vec::new();
         let text = "日本語の文章と a-long-url-without-any-spaces ".repeat(20);
-        append_card(&mut rows, "sam · RIGHT:25", &text, 32, false, false);
+        append_card(
+            &mut rows,
+            "sam · RIGHT:25",
+            &text,
+            32,
+            false,
+            false,
+            &Theme::default(),
+        );
         assert_eq!(rows.len(), 9);
         assert!(
             rows.iter()
@@ -5247,7 +5526,15 @@ mod tests {
             assert!(Line::from(line).width() <= 27);
         }
         let mut drafts = Vec::new();
-        append_card(&mut drafts, "draft", &text, 32, true, false);
+        append_card(
+            &mut drafts,
+            "draft",
+            &text,
+            32,
+            true,
+            false,
+            &Theme::default(),
+        );
         assert!(
             drafts
                 .iter()
@@ -5268,12 +5555,12 @@ mod tests {
         let mut deletions = 0;
         for y in 5..34 {
             let background = buffer[(119, y)].bg;
-            additions += usize::from(background == ADDITION);
-            deletions += usize::from(background == DELETION);
+            additions += usize::from(background == Theme::default().addition);
+            deletions += usize::from(background == Theme::default().deletion);
         }
         assert!(additions >= 5);
         assert!(deletions >= 2);
-        assert_eq!(buffer[(0, 35)].bg, PANEL);
+        assert_eq!(buffer[(0, 35)].bg, Theme::default().panel);
     }
 
     #[test]
@@ -5283,10 +5570,10 @@ mod tests {
         app.loaded(demo_data()).unwrap();
         app.review.as_mut().unwrap().show_comments = false;
         for (position, background) in [
-            (0, SELECTED),
-            (1, SELECTED),
-            (2, SELECTED_DELETION),
-            (4, SELECTED_ADDITION),
+            (0, Theme::default().selected),
+            (1, Theme::default().selected),
+            (2, Theme::default().selected_deletion),
+            (4, Theme::default().selected_addition),
         ] {
             app.review.as_mut().unwrap().positions[0] = position;
             let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
@@ -5303,7 +5590,10 @@ mod tests {
                 );
             }
         }
-        assert_ne!(SELECTED_ADDITION, SELECTED_DELETION);
+        assert_ne!(
+            Theme::default().selected_addition,
+            Theme::default().selected_deletion
+        );
     }
 
     #[test]
@@ -5318,19 +5608,24 @@ mod tests {
             anchor: 2,
             extending: true,
         });
-        let rows = review_rows(review, &HashSet::new(), 89, false, false);
+        let rows = review_rows(review, &HashSet::new(), 89, false, false, &Theme::default());
         for (index, line) in review.current_lines().iter().enumerate() {
             let row = rows.iter().find(|row| row.source == Some(index)).unwrap();
             if (2..=5).contains(&index) {
                 let expected = match line.kind {
-                    LineKind::Addition => SELECTED_ADDITION,
-                    LineKind::Deletion => SELECTED_DELETION,
-                    _ => SELECTED,
+                    LineKind::Addition => Theme::default().selected_addition,
+                    LineKind::Deletion => Theme::default().selected_deletion,
+                    _ => Theme::default().selected,
                 };
                 assert_eq!(row.background, expected);
             } else {
                 assert!(
-                    ![SELECTED, SELECTED_ADDITION, SELECTED_DELETION].contains(&row.background)
+                    ![
+                        Theme::default().selected,
+                        Theme::default().selected_addition,
+                        Theme::default().selected_deletion
+                    ]
+                    .contains(&row.background)
                 );
             }
         }
@@ -5401,7 +5696,7 @@ mod tests {
             author: "sam".into(),
             in_reply_to_id: None,
         }];
-        let rows = review_rows(review, &HashSet::new(), 32, false, false);
+        let rows = review_rows(review, &HashSet::new(), 32, false, false, &Theme::default());
         assert_eq!(
             rows.iter()
                 .filter(|row| row_text(row).contains("LEFT:19–20"))
@@ -5560,7 +5855,7 @@ mod tests {
         app.opened(overview_metadata());
         app.tab = PageTab::Guide;
         app.overview.as_mut().unwrap().ai = AiStatus::Ready(Box::new(analysis_fixture()));
-        let rows = overview_rows(&analysis_fixture(), 80, true);
+        let rows = overview_rows(&analysis_fixture(), 80, true, &Theme::default());
         let text = rows
             .iter()
             .flat_map(|row| row.line.spans.iter().map(|span| span.content.as_ref()))
@@ -5657,18 +5952,23 @@ mod tests {
         let text = markdown_text(
             "# Read this\n\nUse **bounded retries** with `budget`.\n\n```rust\n    sleep(delay);\n```\n\n[Guide](https://example.com)",
             60,
+            &Theme::default(),
         );
         let plain = text.to_string();
         assert!(plain.contains("Read this") && !plain.contains("# Read"));
         assert!(!plain.contains("**") && !plain.contains("```"));
-        assert!(text.lines.iter().any(|line| line.style.fg == Some(ACCENT)
-            && line.style.add_modifier.contains(Modifier::BOLD)));
+        assert!(
+            text.lines
+                .iter()
+                .any(|line| line.style.fg == Some(Theme::default().accent)
+                    && line.style.add_modifier.contains(Modifier::BOLD))
+        );
         assert!(
             text.lines
                 .iter()
                 .flat_map(|line| &line.spans)
                 .any(|span| span.content.contains("budget")
-                    && span.style.bg == Some(CODE_BACKGROUND))
+                    && span.style.bg == Some(Theme::default().code_background))
         );
         let block = text
             .lines
@@ -5678,12 +5978,22 @@ mod tests {
         assert!(block.to_string().starts_with("│     sleep"));
         assert_eq!(block.width(), 60);
         assert!(
-            markdown_text("```rust\n\tlet delay = budget;\n```", 60)
+            markdown_text("```rust\n\tlet delay = budget;\n```", 60, &Theme::default())
                 .to_string()
                 .contains("│     let delay")
         );
-        assert!(text.lines.iter().flat_map(|line| &line.spans).any(|span| span.content.contains("Guide") && span.style.fg == Some(COMMENT_ACCENT)));
-        assert!(markdown_text("\\-\\-\\-", 24).to_string().contains("---"));
+        assert!(
+            text.lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.content.contains("Guide")
+                    && span.style.fg == Some(Theme::default().comment_accent))
+        );
+        assert!(
+            markdown_text("\\-\\-\\-", 24, &Theme::default())
+                .to_string()
+                .contains("---")
+        );
     }
 
     #[test]
@@ -5698,6 +6008,7 @@ mod tests {
         let list = markdown_text(
             "- **A lengthy item** continues over several lines with `code` in it.",
             24,
+            &Theme::default(),
         );
         assert!(list.lines.len() > 2);
         assert!(
@@ -5710,6 +6021,7 @@ mod tests {
         let table = markdown_text(
             "| Behavior | Why |\n| --- | --- |\n| 長い説明の文章がここに入ります | Preserve the deadline |",
             32,
+            &Theme::default(),
         );
         assert!(table.lines.iter().all(|line| line.width() <= 32));
         assert!(table.to_string().contains("Behavior"));
@@ -5718,7 +6030,7 @@ mod tests {
                 .lines
                 .iter()
                 .flat_map(|line| &line.spans)
-                .any(|span| span.style.fg == Some(ACCENT))
+                .any(|span| span.style.fg == Some(Theme::default().accent))
         );
     }
 
@@ -5728,7 +6040,7 @@ mod tests {
         analysis.summary = "Review **bounded waits** using `budget`.".into();
         analysis.changes[0].detail = "- Keep the **deadline**.\n- Return an error.\n\n```rust\nreturn Err(Error::DeadlineExceeded);\n```".into();
         analysis.changes[0].files = vec!["src/*literal*.rs".into()];
-        let rows = overview_rows(&analysis, 80, true);
+        let rows = overview_rows(&analysis, 80, true, &Theme::default());
         let plain = rows
             .iter()
             .map(|row| row.line.to_string())
@@ -5741,7 +6053,7 @@ mod tests {
             rows.iter()
                 .flat_map(|row| &row.line.spans)
                 .any(|span| span.content.contains("budget")
-                    && span.style.bg == Some(CODE_BACKGROUND))
+                    && span.style.bg == Some(Theme::default().code_background))
         );
         assert!(
             rows.iter()
