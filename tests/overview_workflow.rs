@@ -371,6 +371,7 @@ mod cli {
                 ai_handle: None,
                 review_cancels: Default::default(),
                 handoff: None,
+                cwd_file: None,
             };
             let (sender, _receiver) = mpsc::channel();
             for result in [
@@ -433,6 +434,7 @@ mod cli {
                 ai_handle: None,
                 review_cancels: [("review".to_owned(), review.clone())].into(),
                 handoff: None,
+                cwd_file: None,
             };
 
             stop_ai_work(&mut app, &mut runtime);
@@ -482,6 +484,7 @@ mod cli {
                 ai_handle: None,
                 review_cancels: Default::default(),
                 handoff: None,
+                cwd_file: None,
             };
             let (sender, _receiver) = mpsc::channel();
             let stale = JobResult::Analysis {
@@ -630,6 +633,7 @@ mod cli {
                 ai_handle: Some(handle),
                 review_cancels: Default::default(),
                 handoff: None,
+                cwd_file: None,
             };
             runtime.sync(8);
             assert!(cancel.load(Ordering::Relaxed));
@@ -666,6 +670,7 @@ mod cli {
                     ai_handle: Some(handle),
                     review_cancels: Default::default(),
                     handoff: None,
+                    cwd_file: None,
                 };
             }
             assert!(cancel.load(Ordering::Relaxed));
@@ -704,6 +709,7 @@ mod cli {
                 ai_handle: None,
                 review_cancels: Default::default(),
                 handoff: None,
+                cwd_file: None,
             };
             let (sender, _) = mpsc::channel();
             for (generation, request) in [(6, 3), (7, 2)] {

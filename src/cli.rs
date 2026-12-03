@@ -65,6 +65,13 @@ enum Mode {
         #[command(subcommand)]
         command: SkillCommand,
     },
+    /// Print shell integration that moves your shell to the review workspace instead of starting another shell there
+    Init { shell: IntegratedShell },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum IntegratedShell {
+    Zsh,
 }
 
 #[derive(Subcommand)]
@@ -138,6 +145,13 @@ struct Args {
     model: Option<String>,
     #[arg(long, help = "Print the configuration path and exit")]
     config_path: bool,
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        help = "On leaving for the review workspace, write its path to FILE instead of starting a shell there; `prpr init` integrations pass this"
+    )]
+    cwd_file: Option<PathBuf>,
     #[arg(
         long,
         global = true,
@@ -332,18 +346,28 @@ pub(crate) struct Runtime {
     review_cancels: HashMap<String, Arc<AtomicBool>>,
     /// Set when the user leaves for the workspace shell, which ends the review.
     handoff: Option<ShellHandoff>,
+    /// Where a shell integration reads the workspace to move to, when one started prpr.
+    cwd_file: Option<PathBuf>,
 }
 
-/// The shell that takes over the terminal once prpr has quit.
+/// The review workspace the user continues in once prpr has quit.
 struct ShellHandoff {
     workspace: PathBuf,
     banner: String,
+    cwd_file: Option<PathBuf>,
 }
 
 impl ShellHandoff {
-    /// Replaces prpr with the user's shell, so leaving that shell returns to where prpr was started.
+    /// Names the workspace for a shell integration to move to; without one, replaces prpr with the user's shell there, so leaving that shell returns to where prpr was started.
     fn enter(self) -> Result<()> {
-        use std::os::unix::process::CommandExt;
+        use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+        if let Some(file) = &self.cwd_file {
+            std::fs::write(file, self.workspace.as_os_str().as_bytes()).with_context(|| {
+                format!("Cannot write the workspace path to {}", file.display())
+            })?;
+            println!("{}", self.banner);
+            return Ok(());
+        }
         println!("{}", self.banner);
         let shell = shell_program(std::env::var_os("SHELL"));
         let error = Command::new(&shell).current_dir(&self.workspace).exec();
@@ -481,6 +505,13 @@ fn review() -> Result<Option<ShellHandoff>> {
         }
         return Ok(None);
     }
+    if let Some(Mode::Init {
+        shell: IntegratedShell::Zsh,
+    }) = &args.command
+    {
+        print!("{}", include_str!("../shell/init.zsh"));
+        return Ok(None);
+    }
     if let Some(Mode::Sync { rebase }) = &args.command {
         let synced = workspace::sync(&std::env::current_dir()?, *rebase)?;
         println!("{}", sync_report(&synced));
@@ -596,6 +627,7 @@ fn review() -> Result<Option<ShellHandoff>> {
     terminal.resize(terminal.size()?.into())?;
     let (sender, receiver) = mpsc::channel();
     let mut runtime = Runtime::default();
+    runtime.cwd_file = args.cwd_file.clone();
     if app.local_spec.is_some() {
         dispatch(
             Action::RefreshLocal,
@@ -2113,12 +2145,20 @@ fn shell_program(shell: Option<std::ffi::OsString>) -> PathBuf {
         .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from)
 }
 
-fn shell_banner(pr: &PullRequest, workspace: &Path, drift: Option<workspace::Drift>) -> String {
+/// `same_shell` is whether the shell that started prpr moves to the workspace, where `exit` would close the terminal instead of going back.
+fn shell_banner(
+    pr: &PullRequest,
+    workspace: &Path,
+    drift: Option<workspace::Drift>,
+    same_shell: bool,
+) -> String {
     let mut banner = format!(
-        "prpr: shell in {} ({} #{}). prpr has quit; `exit` returns to where it was started, and `prpr sync` moves this workspace to the PR's latest commit.",
+        "prpr: {} {} ({} #{}). prpr has quit; `{}` returns to where it was started, and `prpr sync` moves this workspace to the PR's latest commit.",
+        if same_shell { "now in" } else { "shell in" },
         workspace.display(),
         pr.id.repo,
-        pr.id.number
+        pr.id.number,
+        if same_shell { "cd -" } else { "exit" },
     );
     match drift {
         None => {}
@@ -2174,7 +2214,8 @@ fn hand_off(app: &mut App, runtime: &mut Runtime, pr: &PullRequest, workspace: &
         Ok(drift) => {
             runtime.handoff = Some(ShellHandoff {
                 workspace: workspace.to_path_buf(),
-                banner: shell_banner(pr, workspace, drift),
+                banner: shell_banner(pr, workspace, drift, runtime.cwd_file.is_some()),
+                cwd_file: runtime.cwd_file.clone(),
             });
         }
         Err(error) => app.message(format!("{error:#}"), true),
@@ -2491,10 +2532,42 @@ mod tests {
     }
 
     #[test]
+    fn leaving_through_the_shell_integration_writes_the_workspace_for_the_calling_shell() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("cwd");
+        ShellHandoff {
+            workspace: PathBuf::from("/reviews/service-pr-42"),
+            banner: String::new(),
+            cwd_file: Some(file.clone()),
+        }
+        .enter()
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "/reviews/service-pr-42"
+        );
+    }
+
+    #[test]
+    fn workspace_banner_says_how_to_get_back_from_the_shell_that_was_entered() {
+        let pr = app::demo_data().pr;
+        let path = Path::new("/reviews/pr-42");
+        let child = shell_banner(&pr, path, None, false);
+        assert!(child.contains("`exit` returns") && !child.contains("`cd -`"));
+        let same = shell_banner(&pr, path, None, true);
+        assert!(same.contains("`cd -` returns") && !same.contains("`exit`"));
+        for banner in [child, same] {
+            assert!(banner.contains("/reviews/pr-42"));
+            assert!(banner.contains("example/service #42"));
+            assert!(banner.contains("`prpr sync`"));
+        }
+    }
+
+    #[test]
     fn workspace_shell_banner_warns_only_when_the_workspace_drifted() {
         let pr = app::demo_data().pr;
         let path = Path::new("/reviews/pr-42");
-        let clean = shell_banner(&pr, path, None);
+        let clean = shell_banner(&pr, path, None, false);
         assert!(clean.contains("/reviews/pr-42"));
         assert!(clean.contains("example/service #42"));
         assert!(clean.contains("prpr has quit"));
@@ -2502,11 +2575,11 @@ mod tests {
         assert!(clean.contains("`prpr sync`"));
         assert!(!clean.contains("warning"));
         assert!(
-            shell_banner(&pr, path, Some(workspace::Drift::LocalChanges))
+            shell_banner(&pr, path, Some(workspace::Drift::LocalChanges), false)
                 .contains("warning: this workspace has local changes")
         );
         assert!(
-            shell_banner(&pr, path, Some(workspace::Drift::Revision))
+            shell_banner(&pr, path, Some(workspace::Drift::Revision), false)
                 .contains("warning: this workspace is on a different revision")
         );
     }

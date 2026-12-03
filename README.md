@@ -360,6 +360,7 @@ prpr 123 --agent none                      # Read without an AI guide
 prpr --config-path                        # Print the configuration path
 prpr --print-keybindings                  # Print effective shortcuts and action names
 prpr --config /path/to/config.toml 123     # Use another configuration file
+prpr init zsh                             # Print the zsh integration for ~/.zshrc
 ```
 
 A repository is detected from the current directory, including subdirectories. A PR URL supplies its own repository. The inbox, refresh, search, and direct number entry stay scoped to that selected repository; there is no account-wide review queue. Outside a repository, use `--repo` or a PR URL.
@@ -568,6 +569,14 @@ repository = "current"   # default: "isolated"
 A workspace is reused for as long as its pull request is reviewed. When the PR gets new commits, including a force push, an untouched workspace moves to the new head in place, so build output and other ignored files survive. A workspace whose directory was deleted is created again. Two repositories with the same name under different owners share a workspace name, so prpr refuses the second one for the same PR number until the first directory is removed. Workspaces made by earlier versions, named `pr-<number>-<sha>`, are left where they are and no longer used.
 
 Press `S` on Overview, AI Guide, or Diff to leave prpr for a shell in the workspace for the PR head, so you can run tests or inspect additional files there. prpr prepares the workspace when needed, quits, and hands the terminal to your `$SHELL`, or `/bin/sh` when that is unset. The key needs only the PR head, so it works while the diff is still loading, and a press made while the pull request is still opening takes effect once it has. Drafts are saved as you write them, so starting prpr again picks the review up; `exit` in that shell returns to the directory prpr was started in. `S` uses the review workspace even inside a checkout of the PR's repository, so your own working copy stays as it is.
+
+To continue in the shell you started prpr from, instead of a new shell inside it, add the zsh integration to `~/.zshrc`:
+
+```zsh
+eval "$(prpr init zsh)"
+```
+
+It defines a `prpr` function around the program. `S` then quits prpr and that shell changes directory to the workspace, so `cd -` returns to where you were and `exit` closes the terminal as usual. A program cannot change the directory of the shell that started it, which is why this takes a shell function: it passes `--cwd-file FILE`, prpr writes the workspace path there when you leave with `S`, and the function moves to it. Wrappers for other shells can use the same flag. Without the integration, `S` starts a new shell as described above.
 
 When the pull request gets new commits, run `prpr sync` in the workspace. It fetches the PR's latest commit, fork PRs included, and moves the workspace onto it. A workspace with local edits or commits of its own is left alone unless you ask with `prpr sync --rebase`, which carries them over to the latest commit and tells you when that leaves conflicts.
 
