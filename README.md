@@ -294,6 +294,55 @@ prpr --config /dev/null --print-keybindings  # Defaults, independent of your con
 
 Changing the AI provider from the app preserves `[keybindings]`.
 
+## Theme
+
+Colors are set in a `[theme]` table in the same configuration file. Each key replaces one color and omitted keys keep their defaults. Restart prpr to apply a change. For example, to make added and deleted rows stand out more:
+
+```toml
+[theme]
+addition = "#24442e"
+deletion = "#542826"
+selected_addition = "#346040"
+selected_deletion = "#763832"
+
+[theme.syntax]
+keyword = "bright-magenta"
+```
+
+A color is `#rrggbb`, an ANSI name (`black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `dark-gray`, `white`, and `bright-` variants such as `bright-red`), a 256-color index written as a string (`"208"`), or `reset` for the terminal's own default. An unknown key or a value that is not a color stops prpr at startup and points at the line.
+
+| Key | Default | Colors |
+|---|---|---|
+| `background` | `#181817` | Main background |
+| `sidebar` | `#1d1d1c` | Background of the header, the tabs, and the file sidebar |
+| `panel` | `#252523` | Headers, hunk rows, and other raised surfaces |
+| `border` | `#3a3a36` | Borders and separators |
+| `text` | `#dad8cf` | Body text |
+| `muted` | `#909086` | Secondary text, line numbers, and code comments |
+| `accent` | `#ddb97e` | Titles, the active tab, the cursor marker, and key hints |
+| `positive` | `#97bd89` | `+` signs and counts, approvals |
+| `negative` | `#da8f84` | `-` signs and counts, errors, requested changes |
+| `warning` | `yellow` | The offline-demo notice |
+| `selected` | `#3e392e` | Background of the cursor row, selected unchanged lines, and the chosen item in lists |
+| `addition` | `#1f3125` | Background of added lines |
+| `deletion` | `#372220` | Background of deleted lines |
+| `selected_addition` | `#304a34` | Background of selected added lines |
+| `selected_deletion` | `#53302b` | Background of selected deleted lines |
+| `comment` | `#232426` | Background of review comments |
+| `comment_accent` | `#9baec7` | Comment headers, links, and inline code |
+| `draft` | `#2c271d` | Background of unsent draft comments |
+| `code_background` | `#202327` | Background of code in Markdown |
+| `user_message` | `#2f2e2a` | Background of your messages in the AI chat |
+| `mark` | `#604c18` | Background of ranges an agent marked |
+| `search_match` | `#264f78` | Background of search matches |
+| `syntax.string` | `#b2c28e` | String literals |
+| `syntax.number` | `#d1a476` | Numbers |
+| `syntax.keyword` | `#baa4ca` | Keywords |
+| `syntax.type` | `#8fb9bc` | Identifiers that start with an uppercase letter |
+| `syntax.function` | `#d6c096` | Names followed by a call |
+
+Changing the AI provider from the app keeps your `[theme]` and writes back only the colors you set.
+
 ## Command options
 
 ```sh
@@ -594,4 +643,4 @@ cargo test --all-targets
 
 The test suite uses temporary local repositories and fake `gh`, `codex`, `claude`, and `agy` executables; it does not post to GitHub or call a live AI provider. Tests require `jj`, Git, and Python 3. The diff fixtures cover old/new line coordinates, renames, absent patches, and malformed hunks. Workflow tests cover metadata-first loading, stale background results, agent cancellation and caching, structured output validation, local persistence, failed writes, stale revisions, submission recovery, and request payloads.
 
-`src/cli.rs` runs the shared command and background jobs, `src/app.rs` owns navigation and dialogs, `src/ui.rs` draws the interface, `src/settings.rs` persists configuration, `src/analysis.rs` runs and validates AI explanations, `src/assistant.rs` supplies focused questions and follow-ups, `src/thread.rs` groups review replies, `src/github.rs` talks to GitHub through `gh`, `src/diff.rs` maps patch lines to comment coordinates, `src/workspace.rs` manages isolated Jujutsu checkouts, and `src/store.rs` persists local review state.
+`src/cli.rs` runs the shared command and background jobs, `src/app.rs` owns navigation and dialogs, `src/ui.rs` draws the interface, `src/settings.rs` persists configuration, `src/theme.rs` defines the configurable colors, `src/analysis.rs` runs and validates AI explanations, `src/assistant.rs` supplies focused questions and follow-ups, `src/thread.rs` groups review replies, `src/github.rs` talks to GitHub through `gh`, `src/diff.rs` maps patch lines to comment coordinates, `src/workspace.rs` manages isolated Jujutsu checkouts, and `src/store.rs` persists local review state.

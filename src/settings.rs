@@ -289,7 +289,7 @@ pub struct Settings {
     pub diff: DiffConfig,
     pub editor: EditorConfig,
     pub keybindings: crate::keybindings::Keybindings,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "crate::theme::Theme::is_default")]
     pub theme: crate::theme::Theme,
     #[serde(skip_serializing_if = "WorkspaceConfig::is_unset")]
     pub workspace: WorkspaceConfig,
@@ -359,7 +359,10 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
     use super::*;
+    use crate::theme::{Syntax, Theme};
 
     #[test]
     fn workspace_root_expands_the_home_directory() {
@@ -417,6 +420,69 @@ mod tests {
         let mut settings = Settings::default();
         settings.workspace.root = Some("~/reviews".into());
         save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn theme_overrides_only_the_colors_it_names() {
+        let theme = toml::from_str::<Settings>(
+            "[theme]\naddition = \"#24442e\"\nwarning = \"bright-red\"\n\n[theme.syntax]\nkeyword = \"42\"\n",
+        )
+        .unwrap()
+        .theme;
+        assert_eq!(theme.addition, Color::Rgb(0x24, 0x44, 0x2e));
+        assert_eq!(theme.warning, Color::LightRed);
+        assert_eq!(theme.syntax.keyword, Color::Indexed(42));
+
+        let defaults = Theme::default();
+        let untouched = Theme {
+            addition: defaults.addition,
+            warning: defaults.warning,
+            syntax: Syntax {
+                keyword: defaults.syntax.keyword,
+                ..theme.syntax
+            },
+            ..theme
+        };
+        assert_eq!(untouched, defaults);
+    }
+
+    #[test]
+    fn theme_rejects_unknown_keys_and_unparsable_colors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for (text, culprit) in [
+            ("[theme]\nadditon = \"#24442e\"\n", "additon"),
+            ("[theme]\naddition = \"greenish\"\n", "greenish"),
+            ("[theme.syntax]\nkeywords = \"red\"\n", "keywords"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let error = format!("{:#}", load(&path).unwrap_err());
+            assert!(error.contains(culprit), "{error}");
+            assert!(error.contains("config.toml"), "{error}");
+        }
+    }
+
+    #[test]
+    fn saving_writes_back_only_the_overridden_theme_colors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        save(&path, &Settings::default()).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("theme"));
+
+        let mut settings = Settings::default();
+        settings.theme.deletion = Color::Rgb(84, 40, 38);
+        settings.theme.syntax.r#type = Color::LightBlue;
+        save(&path, &settings).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("deletion = ") && text.contains("type = "),
+            "{text}"
+        );
+        assert!(
+            !text.contains("addition") && !text.contains("keyword"),
+            "{text}"
+        );
         assert_eq!(load(&path).unwrap(), settings);
     }
 

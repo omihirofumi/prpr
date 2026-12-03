@@ -188,3 +188,25 @@ fn unsorted_api_files_form_contiguous_groups_with_matching_source_navigation() {
         Some((Side::Right, 18))
     );
 }
+
+#[test]
+fn theme_colors_from_the_configuration_reach_the_rendered_diff() {
+    use ratatui::style::Color;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = App::new(directory.path().into(), false);
+    app.settings = toml::from_str("[theme]\naddition = \"#010203\"\n").unwrap();
+    app.loaded(app::demo_data()).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+
+    let backgrounds = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.bg)
+        .collect::<Vec<_>>();
+    assert!(backgrounds.contains(&Color::Rgb(1, 2, 3)));
+    assert!(!backgrounds.contains(&prpr::theme::Theme::default().addition));
+}
