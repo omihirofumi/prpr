@@ -391,7 +391,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 .map_or_else(String::new, ToString::to_string)
         };
         format!(
-            " Enter actions  r reply  x resolve  j/k leave the comment  {} next comment  {} all comments  {} help",
+            " Enter actions  r reply  x resolve  {} expand  j/k leave the comment  {} next comment  {} all comments  {} help",
+            key("expand_comment"),
             key("next_comment"),
             key("threads"),
             key("help")
@@ -427,6 +428,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 ("focus_diff", "comment actions"),
                 ("reply_thread", "reply"),
                 ("resolve_thread", "resolve"),
+                ("expand_comment", "expand"),
                 ("next_comment", "next comment"),
                 ("threads", "all comments"),
                 ("help", "help"),
@@ -2525,6 +2527,24 @@ fn review_rows(
         .to_string()
         .len()
         .max(3);
+    let append = |rows: &mut Vec<ViewRow>, thread: &Thread<'_>, location: Option<&str>| {
+        let card = if review.expanded.contains(&thread.root.id) {
+            Card::Unfolded
+        } else {
+            Card::Folded
+        };
+        match (resolved.contains(&thread.root.id), card) {
+            (true, Card::Unfolded) => {
+                let location = location.map_or_else(
+                    || "✓ resolved".to_owned(),
+                    |label| format!("✓ resolved · {label}"),
+                );
+                append_thread(rows, thread, width, Some(&location), card, theme);
+            }
+            (true, _) => append_resolved(rows, thread, theme),
+            (false, _) => append_thread(rows, thread, width, location, card, theme),
+        }
+    };
     let focused_card = review.focused_card();
     let on_line = |index: usize| index == review.position() && focused_card.is_none();
     let state = |index: usize, line: &DiffLine| RowState {
@@ -2618,11 +2638,7 @@ fn review_rows(
             if let Some(comments) = anchored.get(&index) {
                 for thread in comments {
                     let start = rows.len();
-                    if resolved.contains(&thread.root.id) {
-                        append_resolved(&mut rows, thread, theme);
-                    } else {
-                        append_thread(&mut rows, thread, width, None, theme);
-                    }
+                    append(&mut rows, thread, None);
                     focus(&mut rows, start);
                 }
             }
@@ -2638,7 +2654,7 @@ fn review_rows(
                         ),
                         &draft.body,
                         width,
-                        true,
+                        Card::Draft,
                         false,
                         theme,
                     );
@@ -2662,11 +2678,7 @@ fn review_rows(
             } else {
                 "outside displayed diff"
             };
-            if resolved.contains(&thread.root.id) {
-                append_resolved(&mut rows, thread, theme);
-            } else {
-                append_thread(&mut rows, thread, width, Some(label), theme);
-            }
+            append(&mut rows, thread, Some(label));
         }
     }
     if review.show_comments && !unmatched_drafts.is_empty() {
@@ -2685,7 +2697,7 @@ fn review_rows(
                 ),
                 &draft.body,
                 width,
-                true,
+                Card::Draft,
                 false,
                 theme,
             );
@@ -3177,6 +3189,7 @@ fn append_thread(
     thread: &Thread<'_>,
     width: u16,
     location: Option<&str>,
+    card: Card,
     theme: &Theme,
 ) {
     let anchor = thread.anchor().map_or_else(
@@ -3217,7 +3230,7 @@ fn append_thread(
         &title,
         &thread.root.body,
         width,
-        false,
+        card,
         !thread.replies.is_empty(),
         theme,
     );
@@ -3227,11 +3240,19 @@ fn append_thread(
             &format!("↳ {} · reply", reply.author),
             &reply.body,
             width,
-            false,
+            card,
             index + 1 < thread.replies.len(),
             theme,
         );
     }
+}
+
+/// What a comment card holds, and whether a long body is cut to its first lines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Card {
+    Draft,
+    Folded,
+    Unfolded,
 }
 
 fn append_card(
@@ -3239,10 +3260,12 @@ fn append_card(
     title: &str,
     body: &str,
     width: u16,
-    draft: bool,
+    card: Card,
     continues: bool,
     theme: &Theme,
 ) {
+    const PREVIEW: usize = 6;
+    let draft = card == Card::Draft;
     let background = if draft { theme.draft } else { theme.comment };
     let accent = if draft {
         theme.accent
@@ -3256,15 +3279,21 @@ fn append_card(
         accent,
     ));
     let wrapped = wrap_comment(body, available);
-    for line in wrapped.iter().take(6) {
+    let shown = if card == Card::Unfolded {
+        wrapped.len()
+    } else {
+        PREVIEW
+    };
+    for line in wrapped.iter().take(shown) {
         rows.push(ViewRow::text(format!("  │ {line}"), background, theme.text));
     }
-    if wrapped.len() > 6 {
+    let hidden = wrapped.len().saturating_sub(shown);
+    if hidden > 0 {
         rows.push(ViewRow::text(
-            if draft {
-                "  │ … open saved drafts"
-            } else {
-                "  │ … open full thread"
+            match (draft, hidden) {
+                (true, _) => "  │ … open saved drafts".to_owned(),
+                (false, 1) => "  │ … 1 more line".to_owned(),
+                (false, _) => format!("  │ … {hidden} more lines"),
             },
             background,
             theme.muted,
@@ -5505,24 +5534,23 @@ mod tests {
     }
 
     #[test]
-    fn long_comment_cards_wrap_and_offer_full_text_access() {
+    fn long_comment_cards_wrap_and_say_how_much_is_hidden() {
         let mut rows = Vec::new();
         let text = "日本語の文章と a-long-url-without-any-spaces ".repeat(20);
+        let wrapped = wrap_comment(&text, 27);
         append_card(
             &mut rows,
             "sam · RIGHT:25",
             &text,
             32,
-            false,
+            Card::Folded,
             false,
             &Theme::default(),
         );
         assert_eq!(rows.len(), 9);
-        assert!(
-            rows.iter()
-                .any(|row| row_text(row).contains("open full thread"))
-        );
-        for line in wrap_comment(&text, 27) {
+        let hidden = format!("… {} more lines", wrapped.len() - 6);
+        assert!(rows.iter().any(|row| row_text(row).contains(&hidden)));
+        for line in wrapped {
             assert!(Line::from(line).width() <= 27);
         }
         let mut drafts = Vec::new();
@@ -5531,7 +5559,7 @@ mod tests {
             "draft",
             &text,
             32,
-            true,
+            Card::Draft,
             false,
             &Theme::default(),
         );
@@ -5540,6 +5568,104 @@ mod tests {
                 .iter()
                 .any(|row| row_text(row).contains("open saved drafts"))
         );
+    }
+
+    #[test]
+    fn an_unfolded_card_shows_its_whole_body() {
+        let mut rows = Vec::new();
+        let text = "日本語の文章と a-long-url-without-any-spaces ".repeat(20);
+        append_card(
+            &mut rows,
+            "sam · RIGHT:25",
+            &text,
+            32,
+            Card::Unfolded,
+            false,
+            &Theme::default(),
+        );
+        assert_eq!(rows.len(), wrap_comment(&text, 27).len() + 2);
+        assert!(rows.iter().all(|row| !row_text(row).contains('…')));
+    }
+
+    fn numbered_points(count: usize) -> String {
+        (1..=count)
+            .map(|number| format!("point {number}."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn an_expanded_thread_is_drawn_in_full_under_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        let mut data = demo_data();
+        data.comments[0].body = numbered_points(12);
+        data.comments[1].body = numbered_points(9).replace("point", "answer");
+        app.loaded(data).unwrap();
+        let texts = |app: &App| {
+            review_rows(
+                app.review.as_ref().unwrap(),
+                &HashSet::new(),
+                80,
+                false,
+                false,
+                &Theme::default(),
+            )
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>()
+        };
+        let shows = |app: &App, text: &str| texts(app).iter().any(|row| row.contains(text));
+
+        assert!(shows(&app, "… 6 more lines"));
+        assert!(!shows(&app, "point 12."));
+
+        app.review.as_mut().unwrap().expanded.insert(1);
+        assert!(shows(&app, "point 12."));
+        assert!(shows(&app, "answer 9."), "the replies open with the thread");
+        assert!(!shows(&app, "more lines"));
+    }
+
+    #[test]
+    fn an_expanded_resolved_thread_shows_its_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        let resolved = HashSet::from([1]);
+        let texts = |app: &App| {
+            review_rows(
+                app.review.as_ref().unwrap(),
+                &resolved,
+                80,
+                false,
+                false,
+                &Theme::default(),
+            )
+            .iter()
+            .map(row_text)
+            .collect::<Vec<_>>()
+        };
+        assert!(
+            !texts(&app)
+                .iter()
+                .any(|row| row.contains("time spent in send()"))
+        );
+
+        app.review.as_mut().unwrap().expanded.insert(1);
+        let rows = texts(&app);
+        assert!(rows.iter().any(|row| row.contains("✓ resolved · sam")));
+        assert!(rows.iter().any(|row| row.contains("time spent in send()")));
+    }
+
+    #[test]
+    fn the_footer_names_the_key_that_expands_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.execute_binding("next_comment").unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(screen(&terminal).contains("z expand"));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 #[path = "commands.rs"]
 pub mod commands;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -366,6 +369,8 @@ pub struct ReviewState {
     pub focus: Focus,
     pub horizontal: u16,
     pub show_comments: bool,
+    /// Threads drawn in full in the diff, by the id of their first comment.
+    pub expanded: HashSet<u64>,
     pub selection: Option<Selection>,
     pub drafts: Vec<DraftComment>,
     pub workspace: Option<PathBuf>,
@@ -1697,6 +1702,11 @@ impl App {
                 .review
                 .as_ref()
                 .is_none_or(|review| review.show_comments),
+            expanded: self
+                .review
+                .as_ref()
+                .map(|review| review.expanded.clone())
+                .unwrap_or_default(),
             selection: None,
             drafts,
             workspace: None,
@@ -1928,6 +1938,10 @@ impl App {
                 return Ok(Action::None);
             }
             "resolve_thread" if in_diff => return self.resolve_cursor_thread(),
+            "expand_comment" if in_diff => {
+                self.toggle_expanded();
+                return Ok(Action::None);
+            }
             "focus_diff"
                 if in_diff
                     && self
@@ -3257,6 +3271,41 @@ impl App {
                 ),
                 false,
             );
+        }
+    }
+
+    /// Opens or folds the focused thread, or every thread on the cursor line when no card holds
+    /// the cursor; a line that is only partly open opens fully.
+    fn toggle_expanded(&mut self) {
+        let items = self
+            .focused_item()
+            .map_or_else(|| self.cursor_items(), |item| vec![item]);
+        let roots = items
+            .iter()
+            .filter_map(|item| match item.target {
+                inbox::Target::Thread(root) => Some(root),
+                inbox::Target::Draft(_) => None,
+            })
+            .collect::<Vec<_>>();
+        if roots.is_empty() {
+            let text = if items.is_empty() {
+                "No comment on this line to expand".to_owned()
+            } else {
+                format!(
+                    "A draft reads in full in the drafts list ({})",
+                    self.shortcut("drafts")
+                )
+            };
+            self.message(text, false);
+            return;
+        }
+        let expanded = &mut self.review.as_mut().unwrap().expanded;
+        if roots.iter().all(|root| expanded.contains(root)) {
+            for root in &roots {
+                expanded.remove(root);
+            }
+        } else {
+            expanded.extend(roots);
         }
     }
 
@@ -4797,6 +4846,64 @@ mod tests {
             matches!(app.dialog, Some(Dialog::Comments { .. })),
             "Esc returns to the list"
         );
+    }
+
+    #[test]
+    fn the_expand_shortcut_opens_and_folds_the_focused_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.review_threads = demo_threads();
+        let expanded = |app: &App| app.review.as_ref().unwrap().expanded.clone();
+
+        app.key(key('z')).unwrap();
+        assert!(expanded(&app).is_empty(), "no comment on the first line");
+
+        app.key(key('}')).unwrap();
+        app.key(key('z')).unwrap();
+        assert_eq!(expanded(&app), HashSet::from([1]));
+        app.key(key('z')).unwrap();
+        assert!(expanded(&app).is_empty());
+    }
+
+    #[test]
+    fn without_a_focused_card_the_expand_shortcut_covers_the_whole_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.review_threads = demo_threads();
+        let expanded = |app: &App| app.review.as_ref().unwrap().expanded.clone();
+        app.key(key('}')).unwrap();
+        let mut anchor = app.review.as_ref().unwrap().comment_target(true).unwrap();
+        anchor.body = "Why min()?".into();
+        app.add_note(anchor, None, "user".into()).unwrap();
+        app.key(key('k')).unwrap();
+        assert_eq!(app.review.as_ref().unwrap().focused_card(), None);
+
+        app.key(key('z')).unwrap();
+        assert_eq!(expanded(&app).len(), 2, "the comment and the note");
+
+        app.key(key('j')).unwrap();
+        app.key(key('z')).unwrap();
+        assert_eq!(expanded(&app).len(), 1, "only the focused comment folds");
+        assert!(!expanded(&app).contains(&1));
+
+        app.key(key('k')).unwrap();
+        app.key(key('z')).unwrap();
+        assert_eq!(expanded(&app).len(), 2, "a partly open line opens fully");
+        app.key(key('z')).unwrap();
+        assert!(expanded(&app).is_empty());
+    }
+
+    #[test]
+    fn expanded_threads_stay_open_when_the_review_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().into(), true);
+        app.loaded(demo_data()).unwrap();
+        app.key(key('}')).unwrap();
+        app.key(key('z')).unwrap();
+        app.loaded(demo_data()).unwrap();
+        assert!(app.review.as_ref().unwrap().expanded.contains(&1));
     }
 
     #[test]

@@ -202,6 +202,17 @@ pub fn available(app: &App, query: &str) -> Vec<Command> {
             )
             .action("resolve_thread"),
             Command::new(
+                "Expand or fold the comment on the line",
+                "z",
+                'z',
+                "open full thread unfold collapse read whole comment note",
+            )
+            .action("expand_comment")
+            .disabled_if(
+                app.cursor_items().is_empty(),
+                "Move to a line with a comment",
+            ),
+            Command::new(
                 "Add local note",
                 if local { "c / C" } else { "C" },
                 'C',

@@ -139,6 +139,7 @@ specs! {
     ("threads", "List comments, notes, and drafts", D, ["T"]),
     ("reply_thread", "Reply to the comment", D, ["gr"]),
     ("resolve_thread", "Resolve or reopen the comment thread", D, ["gx"]),
+    ("expand_comment", "Expand or fold the comment on the line", D, ["z"]),
     ("notes", "List comments (local notes)", D, ["N"]),
     ("drafts", "List comments (drafts)", D, ["D"]),
     ("comment", "GitHub comment draft / local note", D, ["c"]),

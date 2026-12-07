@@ -113,7 +113,7 @@ fn long_published_comment_tail_is_reachable_in_full_thread_view() {
     app.loaded(data).unwrap();
     app.key(key('j')).unwrap();
     let inline = screen(&mut app, 100, 32);
-    assert!(inline.contains("open full thread"));
+    assert!(inline.contains("… 25 more lines"));
     assert!(!inline.contains("TAIL-OF-PUBLISHED-COMMENT"));
     app.key(key('T')).unwrap();
     let mut tail_visible = false;
@@ -128,6 +128,38 @@ fn long_published_comment_tail_is_reachable_in_full_thread_view() {
         tail_visible,
         "Full-thread scrolling must expose the complete published body"
     );
+}
+
+#[test]
+fn long_published_comment_expands_in_the_diff_and_stays_open_beside_the_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = App::new(directory.path().into(), false);
+    let mut data = app::demo_data();
+    let body = (0..30)
+        .map(|index| format!("Published comment line {index}"))
+        .chain(std::iter::once("TAIL-OF-PUBLISHED-COMMENT".into()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    data.comments = vec![comment(1, Some(18), "RIGHT", &body)];
+    app.loaded(data).unwrap();
+    app.key(key('}')).unwrap();
+    assert!(!screen(&mut app, 100, 60).contains("TAIL-OF-PUBLISHED-COMMENT"));
+
+    app.key(key('z')).unwrap();
+    let expanded = screen(&mut app, 100, 60);
+    assert!(expanded.contains("TAIL-OF-PUBLISHED-COMMENT"));
+    assert!(!expanded.contains("more lines"));
+
+    app.key(key('k')).unwrap();
+    app.key(key('k')).unwrap();
+    assert!(
+        screen(&mut app, 100, 60).contains("TAIL-OF-PUBLISHED-COMMENT"),
+        "the comment stays open after the cursor returns to the code"
+    );
+
+    app.key(key('}')).unwrap();
+    app.key(key('z')).unwrap();
+    assert!(!screen(&mut app, 100, 60).contains("TAIL-OF-PUBLISHED-COMMENT"));
 }
 
 #[test]

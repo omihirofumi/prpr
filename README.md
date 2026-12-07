@@ -481,6 +481,7 @@ Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the
 | `T` / `V` | Comments list / PR conversation and reviews |
 | `j` / `k` onto a comment | Focus the comment card; then `r` reply, `x` resolve, `Enter` all actions |
 | `gr` / `gx` | Reply to / resolve or reopen the comment on the cursor line |
+| `z` | Expand or fold the focused comment, or every comment on the cursor line |
 | `#` | Open a PR by number in the selected repository |
 | `o` | Open the selected PR or saved item |
 | `w` / `e` | Check out the PR in this repository / open source in your editor |
@@ -492,7 +493,7 @@ Navigation and selection follow Helix's line-oriented workflow: `gg` goes to the
 | `r` | Refresh inbox or current PR |
 | `Esc` / `q` | Clear a range, otherwise return to inbox / quit |
 
-The Hunk Review-inspired layout uses a compact file sidebar, separate hunk headers, and shaded addition/deletion rows. The selected source line is highlighted across its full width, with distinct selection colors for added and deleted lines. Comment counts remain visible when the inline threads are hidden. Toggling threads preserves the selected source line, including its comment and Helix coordinates. Long inline cards show a preview; `T` shows the full thread, and `c` there edits a draft. Resolved threads collapse to a single `✓ resolved` row.
+The Hunk Review-inspired layout uses a compact file sidebar, separate hunk headers, and shaded addition/deletion rows. The selected source line is highlighted across its full width, with distinct selection colors for added and deleted lines. Comment counts remain visible when the inline threads are hidden. Toggling threads preserves the selected source line, including its comment and Helix coordinates. Long inline cards show a preview and how many lines it hides; `z` expands the thread in place, `T` shows the full thread in a list, and `c` there edits a draft. Resolved threads collapse to a single `✓ resolved` row until expanded.
 
 The terminal needs at least 48 columns and 12 rows; 100 columns or more gives the diff more space. Paste is supported in comment, summary, and PR-number editors. Arrow keys, Home, End, Backspace, `Ctrl-h` (backspace), and Delete edit text.
 
@@ -517,6 +518,7 @@ Every conversation on a review is one queue: published GitHub threads, local not
 - Comments take the cursor like code lines do. `j` steps from a line into the comment cards under it and on to the next line; `k` steps back up through them. The focused card is highlighted instead of its line.
 - `}` and `{` move to the next or previous open comment, in sidebar file order and then diff order, wrapping around at the ends, and focus its card. The status line shows where you are, such as `Comment 2 of 5 · needs you · src/client.rs:25 · sam`. Visiting a comment shows inline comments if `t` hid them.
 - On a focused comment, `r` replies (or edits your draft), `x` resolves or reopens, and `Enter` shows everything you can do with it: reply, resolve or reopen, show the full thread, edit or delete a draft, or delete a note thread. Each menu choice has a letter (`r`, `x`, `v`, `e`, `d`), and the footer lists the keys while a comment is focused. `Enter` on a code line with comments focuses its first comment and opens the same menu; `gr` and `gx` on a line act on its focused comment, or on the last thread drawn there.
+- A card shows the first six lines of each comment. `z` expands the focused thread in place, replies included, and it stays open while you move through the code; `z` again folds it. On a code line, `z` expands every thread under that line, and folds them once all are open. A resolved thread expands from its single row the same way. Expanded threads stay open across `r`; drafts are read in full with `D`.
 - GitHub threads are resolved on GitHub immediately, as the Resolve conversation button does; local note threads are resolved on this computer.
 - The file sidebar shows `●N` next to a file with N unresolved threads when at least one needs you, and `○N` when all of them are waiting. `*N` still counts your drafts.
 - `T` (also `N` and `D`) lists every unresolved comment, grouped by file, starting at the cursor. The lower half shows the selected thread in full. `Enter` opens the same action menu with **Jump to the code** first; `o` jumps directly, `c` replies (or edits a draft), `x` resolves or reopens, `d` deletes a note thread or draft, `Tab` adds resolved threads, and `J` / `K` scroll the thread.
